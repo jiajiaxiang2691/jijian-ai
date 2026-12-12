@@ -2,6 +2,10 @@ import SwiftUI
 import PhotosUI
 import Security
 import UIKit
+import UniformTypeIdentifiers
+import CoreTransferable
+import AVFoundation
+import PDFKit
 
 // MARK: - App
 
@@ -27,20 +31,50 @@ struct ChatMessage: Identifiable, Codable, Equatable {
     var content: String
     var reasoning: String? = nil
     var images: [Data]? = nil
+    var attachments: [Attachment]? = nil
     var date = Date()
 
+    var fullText: String {
+        var parts: [String] = []
+        for a in attachments ?? [] {
+            if let t = a.text {
+                parts.append("【文件：\(a.name)】\n\(t)\n【文件结束】")
+            }
+            if a.kind == "video" {
+                parts.append("【视频：\(a.name)】\(a.note ?? "")。后面的图片是按时间顺序从这个视频里截的画面。")
+            }
+        }
+        if !content.isEmpty { parts.append(content) }
+        return parts.joined(separator: "\n\n")
+    }
+
+    var allImages: [Data] {
+        (images ?? []) + (attachments ?? []).flatMap { $0.frames ?? [] }
+    }
+
     var apiPayload: [String: Any] {
-        if role == "user", let imgs = images, !imgs.isEmpty {
+        let imgs = allImages
+        if role == "user", !imgs.isEmpty {
             var parts: [[String: Any]] = []
-            if !content.isEmpty { parts.append(["type": "text", "text": content]) }
+            let text = fullText
+            if !text.isEmpty { parts.append(["type": "text", "text": text]) }
             for d in imgs {
                 parts.append(["type": "image_url",
                               "image_url": ["url": "data:image/jpeg;base64," + d.base64EncodedString()]])
             }
             return ["role": role, "content": parts]
         }
-        return ["role": role, "content": content]
+        return ["role": role, "content": role == "user" ? fullText : content]
     }
+}
+
+struct Attachment: Identifiable, Codable, Equatable {
+    var id = UUID()
+    var name: String
+    var kind: String          // "file" 或 "video"
+    var text: String? = nil
+    var frames: [Data]? = nil
+    var note: String? = nil
 }
 
 struct Conversation: Identifiable, Codable, Equatable {
@@ -292,6 +326,160 @@ final class ChatStore: ObservableObject {
     }
 }
 
+// MARK: - Attachments
+
+enum LoadedItem {
+    case image(Data)
+    case attachment(Attachment)
+}
+
+struct VideoTransfer: Transferable {
+    let url: URL
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(contentType: .movie) { v in
+            SentTransferredFile(v.url)
+        } importing: { received in
+            let ext = received.file.pathExtension.isEmpty ? "mov" : received.file.pathExtension
+            let dst = FileManager.default.temporaryDirectory
+                .appendingPathComponent(UUID().uuidString + "." + ext)
+            try FileManager.default.copyItem(at: received.file, to: dst)
+            return VideoTransfer(url: dst)
+        }
+    }
+}
+
+enum AttachmentLoader {
+    static let maxChars = 120_000
+
+    static func clip(_ s: String) -> String {
+        if s.count <= maxChars { return s }
+        return String(s.prefix(maxChars)) + "\n……（文件太长，后面的内容已截掉）"
+    }
+
+    static func image(from data: Data) -> Data? {
+        guard let ui = UIImage(data: data) else { return nil }
+        return ui.downscaled(maxSide: 1536).jpegData(compressionQuality: 0.8)
+    }
+
+    static func load(url: URL) async throws -> LoadedItem {
+        let access = url.startAccessingSecurityScopedResource()
+        defer { if access { url.stopAccessingSecurityScopedResource() } }
+        let name = url.lastPathComponent
+        let ext = url.pathExtension.lowercased()
+        let type = UTType(filenameExtension: ext) ?? .data
+
+        if type.conforms(to: .image) {
+            let d = try Data(contentsOf: url)
+            guard let j = image(from: d) else { throw APIError(message: "图片读不出来：\(name)") }
+            return .image(j)
+        }
+
+        if type.conforms(to: .movie) || type.conforms(to: .audiovisualContent) {
+            let tmp = FileManager.default.temporaryDirectory
+                .appendingPathComponent(UUID().uuidString + "." + (ext.isEmpty ? "mov" : ext))
+            try FileManager.default.copyItem(at: url, to: tmp)
+            defer { try? FileManager.default.removeItem(at: tmp) }
+            return .attachment(try await video(at: tmp, name: name))
+        }
+
+        if type.conforms(to: .pdf) {
+            guard let doc = PDFDocument(url: url) else { throw APIError(message: "PDF 打不开：\(name)") }
+            var text = ""
+            for i in 0..<doc.pageCount {
+                if let t = doc.page(at: i)?.string { text += t + "\n" }
+                if text.count > maxChars { break }
+            }
+            if text.trimmed.isEmpty {
+                throw APIError(message: "这个 PDF 里没有能读的文字（可能是扫描件），可以截图当图片发")
+            }
+            return .attachment(Attachment(name: name, kind: "file", text: clip(text), note: "PDF \(doc.pageCount) 页"))
+        }
+
+        if ["docx", "doc", "xlsx", "xls", "pptx", "ppt", "pages", "numbers", "key", "zip", "rar", "7z"].contains(ext) {
+            throw APIError(message: "\(name)：这种格式暂时读不了。Word / Excel / PPT 可以先导出成 PDF 再发，表格也可以导出成 CSV")
+        }
+
+        let d = try Data(contentsOf: url)
+        if d.count > 20_000_000 { throw APIError(message: "\(name) 太大了（超过 20MB）") }
+        if type.conforms(to: .rtf),
+           let attr = try? NSAttributedString(data: d, options: [.documentType: NSAttributedString.DocumentType.rtf], documentAttributes: nil) {
+            return .attachment(Attachment(name: name, kind: "file", text: clip(attr.string)))
+        }
+        if d.prefix(8000).contains(0) {
+            throw APIError(message: "\(name)：这是二进制文件，读不了。能读：文本、代码、CSV、JSON、PDF、图片、视频")
+        }
+        let gb = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
+        guard let text = String(data: d, encoding: .utf8) ?? String(data: d, encoding: gb) else {
+            throw APIError(message: "\(name)：文字编码认不出来")
+        }
+        return .attachment(Attachment(name: name, kind: "file", text: clip(text)))
+    }
+
+    static func video(at url: URL, name: String, maxFrames: Int = 8) async throws -> Attachment {
+        let asset = AVURLAsset(url: url)
+        let seconds = try await asset.load(.duration).seconds
+        guard seconds.isFinite, seconds > 0 else { throw APIError(message: "视频读不出来：\(name)") }
+        let gen = AVAssetImageGenerator(asset: asset)
+        gen.appliesPreferredTrackTransform = true
+        gen.maximumSize = CGSize(width: 1024, height: 1024)
+        let tol = CMTime(seconds: 0.3, preferredTimescale: 600)
+        gen.requestedTimeToleranceBefore = tol
+        gen.requestedTimeToleranceAfter = tol
+        let n = min(maxFrames, max(1, Int(seconds.rounded(.up))))
+        var frames: [Data] = []
+        for i in 0..<n {
+            let t = CMTime(seconds: seconds * (Double(i) + 0.5) / Double(n), preferredTimescale: 600)
+            if let result = try? await gen.image(at: t),
+               let j = UIImage(cgImage: result.image).jpegData(compressionQuality: 0.7) {
+                frames.append(j)
+            }
+        }
+        guard !frames.isEmpty else { throw APIError(message: "视频画面截不出来：\(name)") }
+        return Attachment(name: name, kind: "video", frames: frames,
+                          note: "时长约 \(Int(seconds.rounded())) 秒，均匀截了 \(frames.count) 张画面，声音没有分析")
+    }
+}
+
+struct AttachmentChip: View {
+    let attachment: Attachment
+    var onRemove: (() -> Void)? = nil
+
+    var body: some View {
+        HStack(spacing: 6) {
+            if attachment.kind == "video", let f = attachment.frames?.first, let ui = UIImage(data: f) {
+                Image(uiImage: ui)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: 36, height: 36)
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                    .overlay(Image(systemName: "play.fill").font(.caption2).foregroundColor(.white))
+            } else {
+                Image(systemName: "doc.text.fill")
+                    .font(.title3)
+                    .foregroundColor(.accentColor)
+                    .frame(width: 36, height: 36)
+            }
+            VStack(alignment: .leading, spacing: 1) {
+                Text(attachment.name).font(.caption).lineLimit(1)
+                Text(attachment.kind == "video" ? "视频 · \(attachment.frames?.count ?? 0) 张画面"
+                                                 : "\(attachment.note ?? "文件") · \(attachment.text?.count ?? 0) 字")
+                    .font(.caption2).foregroundColor(.secondary).lineLimit(1)
+            }
+            if let remove = onRemove {
+                Button { remove() } label: {
+                    Image(systemName: "xmark.circle.fill").foregroundColor(.secondary)
+                }
+                .buttonStyle(.borderless)
+            }
+        }
+        .padding(6)
+        .frame(maxWidth: 240, alignment: .leading)
+        .background(Color(.tertiarySystemBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color(.separator), lineWidth: 0.5))
+    }
+}
+
 // MARK: - Helpers
 
 extension String {
@@ -385,6 +573,11 @@ struct ChatView: View {
     @State private var input = ""
     @State private var images: [Data] = []
     @State private var pickerItems: [PhotosPickerItem] = []
+    @State private var pendingAttachments: [Attachment] = []
+    @State private var showPhotoPicker = false
+    @State private var showFileImporter = false
+    @State private var loadingAttachments = false
+    @State private var attachError: String?
     @State private var streamTask: Task<Void, Never>?
     @State private var errorText: String?
     @State private var showSettings = false
@@ -454,12 +647,35 @@ struct ChatView: View {
         }
         .sheet(isPresented: $showSettings) { SettingsView(onClearAll: nil) }
         .onChange(of: pickerItems) { items in
-            Task { await loadImages(items) }
+            Task { await loadPicked(items) }
         }
     }
 
     private var inputBar: some View {
         VStack(spacing: 6) {
+            if loadingAttachments {
+                HStack(spacing: 8) {
+                    ProgressView()
+                    Text("正在读取…").font(.caption).foregroundColor(.secondary)
+                }
+            }
+            if let e = attachError {
+                Text(e).font(.caption).foregroundColor(.red)
+                    .padding(.horizontal, 10)
+                    .onTapGesture { attachError = nil }
+            }
+            if !pendingAttachments.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack {
+                        ForEach(pendingAttachments) { a in
+                            AttachmentChip(attachment: a) {
+                                pendingAttachments.removeAll { $0.id == a.id }
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                }
+            }
             if !images.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack {
@@ -487,10 +703,17 @@ struct ChatView: View {
                 }
             }
             HStack(alignment: .bottom, spacing: 8) {
-                PhotosPicker(selection: $pickerItems, maxSelectionCount: 4, matching: .images) {
-                    Image(systemName: "photo.on.rectangle")
-                        .font(.title3)
-                        .padding(.bottom, 8)
+                Menu {
+                    Button { showPhotoPicker = true } label: {
+                        Label("照片或视频", systemImage: "photo.on.rectangle")
+                    }
+                    Button { showFileImporter = true } label: {
+                        Label("文件", systemImage: "doc")
+                    }
+                } label: {
+                    Image(systemName: "plus.circle")
+                        .font(.system(size: 26))
+                        .padding(.bottom, 4)
                 }
                 TextField("发消息…", text: $input, axis: .vertical)
                     .lineLimit(1...6)
@@ -506,41 +729,89 @@ struct ChatView: View {
                     Button { send() } label: {
                         Image(systemName: "arrow.up.circle.fill").font(.system(size: 32))
                     }
-                    .disabled(input.trimmed.isEmpty && images.isEmpty)
+                    .disabled((input.trimmed.isEmpty && images.isEmpty && pendingAttachments.isEmpty) || loadingAttachments)
                 }
             }
             .padding(.horizontal, 10)
+            .photosPicker(isPresented: $showPhotoPicker, selection: $pickerItems,
+                          maxSelectionCount: 6, matching: .any(of: [.images, .videos]))
         }
         .padding(.vertical, 8)
-    }
-
-    private func loadImages(_ items: [PhotosPickerItem]) async {
-        guard !items.isEmpty else { return }
-        var out: [Data] = []
-        for it in items {
-            if let d = try? await it.loadTransferable(type: Data.self),
-               let ui = UIImage(data: d),
-               let j = ui.downscaled(maxSide: 1536).jpegData(compressionQuality: 0.8) {
-                out.append(j)
+        .fileImporter(isPresented: $showFileImporter, allowedContentTypes: [.item],
+                      allowsMultipleSelection: true) { result in
+            switch result {
+            case .success(let urls): Task { await loadFiles(urls) }
+            case .failure(let e): attachError = e.localizedDescription
             }
         }
-        images = out
+    }
+
+    private func loadPicked(_ items: [PhotosPickerItem]) async {
+        guard !items.isEmpty else { return }
+        loadingAttachments = true
+        attachError = nil
+        var failed = 0
+        for it in items {
+            let isVideo = it.supportedContentTypes.contains { $0.conforms(to: .movie) || $0.conforms(to: .audiovisualContent) }
+            if isVideo {
+                do {
+                    guard let v = try await it.loadTransferable(type: VideoTransfer.self) else { failed += 1; continue }
+                    defer { try? FileManager.default.removeItem(at: v.url) }
+                    let a = try await AttachmentLoader.video(at: v.url, name: "视频.\(v.url.pathExtension)")
+                    pendingAttachments.append(a)
+                } catch {
+                    failed += 1
+                    attachError = error.localizedDescription
+                }
+            } else if let d = try? await it.loadTransferable(type: Data.self),
+                      let j = AttachmentLoader.image(from: d) {
+                images.append(j)
+            } else {
+                failed += 1
+            }
+        }
+        if failed > 0 && attachError == nil { attachError = "有 \(failed) 个没读出来" }
+        pickerItems = []
+        loadingAttachments = false
+    }
+
+    private func loadFiles(_ urls: [URL]) async {
+        guard !urls.isEmpty else { return }
+        loadingAttachments = true
+        attachError = nil
+        var errors: [String] = []
+        for u in urls {
+            do {
+                switch try await AttachmentLoader.load(url: u) {
+                case .image(let d): images.append(d)
+                case .attachment(let a): pendingAttachments.append(a)
+                }
+            } catch {
+                errors.append(error.localizedDescription)
+            }
+        }
+        if !errors.isEmpty { attachError = errors.joined(separator: "\n") }
+        loadingAttachments = false
     }
 
     private func send() {
         let text = input.trimmed
-        guard !text.isEmpty || !images.isEmpty else { return }
+        guard !text.isEmpty || !images.isEmpty || !pendingAttachments.isEmpty else { return }
         guard settings.isReady else { showSettings = true; return }
         guard let idx = store.index(of: conversationID) else { return }
         errorText = nil
-        let msg = ChatMessage(role: "user", content: text, images: images.isEmpty ? nil : images)
+        let msg = ChatMessage(role: "user", content: text,
+                              images: images.isEmpty ? nil : images,
+                              attachments: pendingAttachments.isEmpty ? nil : pendingAttachments)
         store.conversations[idx].messages.append(msg)
         if store.conversations[idx].title == "新对话" {
-            store.conversations[idx].title = text.isEmpty ? "图片对话" : String(text.prefix(20))
+            store.conversations[idx].title = !text.isEmpty ? String(text.prefix(20))
+                : (pendingAttachments.first?.name ?? "图片对话")
         }
         input = ""
         images = []
-        pickerItems = []
+        pendingAttachments = []
+        attachError = nil
         generate()
     }
 
@@ -630,6 +901,9 @@ struct MessageRow: View {
         HStack(alignment: .top, spacing: 0) {
             if isUser { Spacer(minLength: 48) }
             VStack(alignment: isUser ? .trailing : .leading, spacing: 6) {
+                if let atts = message.attachments, !atts.isEmpty {
+                    ForEach(atts) { a in AttachmentChip(attachment: a) }
+                }
                 if let imgs = message.images, !imgs.isEmpty {
                     ForEach(Array(imgs.enumerated()), id: \.offset) { _, d in
                         if let ui = UIImage(data: d) {
