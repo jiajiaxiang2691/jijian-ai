@@ -1,0 +1,69 @@
+name: Build IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Arrange files
+        run: |
+          set -e
+          mkdir -p Sources Resources/Assets.xcassets/AppIcon.appiconset
+          cp App.swift Sources/App.swift
+          cp icon.png Resources/Assets.xcassets/AppIcon.appiconset/icon.png
+          echo '{"info":{"author":"xcode","version":1}}' > Resources/Assets.xcassets/Contents.json
+          echo '{"images":[{"filename":"icon.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"author":"xcode","version":1}}' > Resources/Assets.xcassets/AppIcon.appiconset/Contents.json
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate project
+        run: xcodegen generate
+
+      - name: Build
+        run: |
+          set -o pipefail
+          xcodebuild -version
+          xcodebuild -project SKChat.xcodeproj -target SKChat -configuration Release \
+            -sdk iphoneos SYMROOT="$PWD/build" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build 2>&1 | tee build.log | grep -E "error:|warning: .*App.swift|BUILD" || true
+          test -d build/Release-iphoneos/SKChat.app
+
+      - name: Package IPA
+        run: |
+          set -e
+          rm -rf Payload && mkdir Payload
+          cp -R build/Release-iphoneos/SKChat.app Payload/
+          zip -qry JiJianAI.ipa Payload
+          ls -lh JiJianAI.ipa
+
+      - name: Upload log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: JiJianAI-ipa
+          path: JiJianAI.ipa
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: 极简AI build ${{ github.run_number }}
+          files: JiJianAI.ipa
