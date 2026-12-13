@@ -1333,6 +1333,7 @@ struct ChatView: View {
     @State private var videoSize = "720x1280"
     @State private var videoSeconds = 10
     @FocusState private var inputFocused: Bool
+    @State private var focusLostAt: Date?
 
     private var conversation: Conversation? {
         store.conversations.first { $0.id == conversationID }
@@ -1351,6 +1352,7 @@ struct ChatView: View {
                             }
                             .frame(maxWidth: .infinity)
                             .modifier(CenteredEmptyState())
+                            .transition(.opacity.combined(with: .scale(scale: 0.96)))
                         }
                         let msgs = conversation?.messages ?? []
                         ForEach(msgs) { m in
@@ -1363,6 +1365,7 @@ struct ChatView: View {
                             )
                             .equatable()
                             .id(m.id)
+                            .transition(.opacity.combined(with: .move(edge: .bottom)))
                         }
                         if let e = errorText {
                             VStack(alignment: .leading, spacing: 8) {
@@ -1378,6 +1381,8 @@ struct ChatView: View {
                         Color.clear.frame(height: 1).id("bottom")
                     }
                     .padding()
+                    .animation(.spring(response: 0.38, dampingFraction: 0.86),
+                               value: conversation?.messages.count)
                 }
                 .scrollDismissesKeyboard(.interactively)
                 .bottomAnchored()
@@ -1395,7 +1400,18 @@ struct ChatView: View {
                         }
                     }
                 }
+                .onReceive(NotificationCenter.default.publisher(
+                    for: UIApplication.userDidTakeScreenshotNotification)) { _ in
+                    // 截图会让系统收起键盘，截完自动把键盘叫回来
+                    let justLost = focusLostAt.map { Date().timeIntervalSince($0) < 2 } ?? false
+                    if inputFocused || justLost {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                            inputFocused = true
+                        }
+                    }
+                }
                 .onChange(of: inputFocused) { focused in
+                    if !focused { focusLostAt = Date() }
                     if focused {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
                             withAnimation { proxy.scrollTo("bottom", anchor: .bottom) }
@@ -1534,6 +1550,9 @@ struct ChatView: View {
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)
                     .glassSurface(cornerRadius: 22)
+                    .overlay(RoundedRectangle(cornerRadius: 22)
+                        .stroke(Color.blue.opacity(inputFocused ? 0.45 : 0), lineWidth: 1.2))
+                    .animation(.easeInOut(duration: 0.2), value: inputFocused)
                 if streamTask != nil {
                     Button { streamTask?.cancel() } label: {
                         Image(systemName: "stop.fill")
@@ -1558,6 +1577,8 @@ struct ChatView: View {
                 }
             }
             .padding(.horizontal, 10)
+            .animation(.spring(response: 0.32, dampingFraction: 0.82), value: hasContent)
+            .animation(.spring(response: 0.32, dampingFraction: 0.82), value: streamTask != nil)
             .photosPicker(isPresented: $showPhotoPicker, selection: $pickerItems,
                           maxSelectionCount: 6, matching: .any(of: [.images, .videos]))
         }
@@ -1638,6 +1659,7 @@ struct ChatView: View {
     }
 
     private func send() {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
         let text = input.trimmed
         if let prompt = videoPrompt(from: text) {
             guard !settings.key(for: settings.videoProvider).trimmed.isEmpty else { showSettings = true; return }
