@@ -2503,7 +2503,7 @@ struct SettingsView: View {
                     NavigationLink {
                         HelpView()
                     } label: {
-                        Label("说明", systemImage: "book")
+                        Label("说明", systemImage: "book").foregroundStyle(.blue)
                     }
                     HStack {
                         Text("版本")
