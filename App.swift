@@ -1350,7 +1350,7 @@ struct ChatView: View {
                                     .font(.footnote).foregroundColor(.secondary)
                             }
                             .frame(maxWidth: .infinity)
-                            .padding(.top, 80)
+                            .modifier(CenteredEmptyState())
                         }
                         let msgs = conversation?.messages ?? []
                         ForEach(msgs) { m in
@@ -2030,6 +2030,17 @@ struct MarkdownText: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .textSelection(.enabled)
+    }
+}
+
+/// 空对话提示放屏幕正中间
+struct CenteredEmptyState: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 17.0, *) {
+            content.containerRelativeFrame(.vertical) { length, _ in length }
+        } else {
+            content.padding(.top, 260)
+        }
     }
 }
 
