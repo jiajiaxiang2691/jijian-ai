@@ -22,6 +22,11 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -105,6 +110,8 @@ import androidx.compose.ui.window.Dialog
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -924,13 +931,12 @@ fun Modifier.glass(corner: Int = 20): Modifier = this
 
 @Composable
 fun TypingDots() {
-    var phase by remember { mutableStateOf(0) }
-    LaunchedEffect(Unit) {
-        while (true) {
-            delay(350)
-            phase = (phase + 1) % 3
-        }
-    }
+    val transition = rememberInfiniteTransition(label = "dots")
+    val t by transition.animateFloat(
+        initialValue = 0f, targetValue = (2 * Math.PI).toFloat(),
+        animationSpec = infiniteRepeatable(tween(1100, easing = LinearEasing), RepeatMode.Restart),
+        label = "t"
+    )
     Row(
         Modifier
             .glass(20)
@@ -939,134 +945,16 @@ fun TypingDots() {
         verticalAlignment = Alignment.CenterVertically
     ) {
         for (i in 0 until 3) {
-            val target = if (phase == i) -4f else 0f
-            val dy by animateFloatAsState(target, label = "dot")
+            val wave = kotlin.math.sin(t - i * 0.9f)
             Box(
                 Modifier
-                    .offset(y = dy.dp)
+                    .offset(y = (-3.5f * wave).dp)
                     .size(8.dp)
-                    .alpha(if (phase == i) 1f else 0.45f)
+                    .alpha(0.55f + 0.45f * wave)
                     .background(UserGradient, CircleShape)
             )
         }
     }
-}
-
-// MARK: - Markdown 基本排版
-
-fun inlineMarkdown(s: String): AnnotatedString = buildAnnotatedString {
-    // 粗体 **x** / __x__、斜体 *x*、代码 `x`、链接 [文字](url)
-    val pattern = Regex("""(\*\*|__)(.+?)\1|`([^`]+)`|\*([^*\n]+)\*|\[([^\]]+)\]\(([^)]+)\)""")
-    var last = 0
-    for (m in pattern.findAll(s)) {
-        if (m.range.first > last) append(s.substring(last, m.range.first))
-        when {
-            m.groupValues[2].isNotEmpty() ->
-                withStyle(SpanStyle(fontWeight = FontWeight.Bold)) { append(m.groupValues[2]) }
-            m.groupValues[3].isNotEmpty() ->
-                withStyle(
-                    SpanStyle(
-                        fontFamily = FontFamily.Monospace,
-                        background = Color.Black.copy(alpha = 0.07f)
-                    )
-                ) { append(m.groupValues[3]) }
-            m.groupValues[4].isNotEmpty() ->
-                withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { append(m.groupValues[4]) }
-            m.groupValues[5].isNotEmpty() ->
-                withStyle(
-                    SpanStyle(color = Color(0xFF2563EB), textDecoration = TextDecoration.Underline)
-                ) { append(m.groupValues[5]) }
-            else -> append(m.value)
-        }
-        last = m.range.last + 1
-    }
-    if (last < s.length) append(s.substring(last))
-}
-
-sealed class MdBlock {
-    data class Heading(val level: Int, val text: String) : MdBlock()
-    data class Paragraph(val text: String) : MdBlock()
-    data class Bullet(val text: String) : MdBlock()
-    data class Numbered(val num: String, val text: String) : MdBlock()
-    data class Quote(val text: String) : MdBlock()
-    data class Code(val text: String) : MdBlock()
-    data class Table(val rows: List<List<String>>) : MdBlock()
-    object Divider : MdBlock()
-}
-
-fun parseMarkdown(text: String): List<MdBlock> {
-    val out = mutableListOf<MdBlock>()
-    val para = mutableListOf<String>()
-    var code: MutableList<String>? = null
-    val table = mutableListOf<List<String>>()
-    fun flushPara() {
-        if (para.isNotEmpty()) {
-            out.add(MdBlock.Paragraph(para.joinToString("\n")))
-            para.clear()
-        }
-    }
-    fun flushTable() {
-        if (table.isNotEmpty()) {
-            out.add(MdBlock.Table(table.toList()))
-            table.clear()
-        }
-    }
-    val numberedRe = Regex("""^(\d+[.、)])\s+(.*)$""")
-    for (raw in text.split("\n")) {
-        val line = raw.trim()
-        if (line.startsWith("```")) {
-            if (code != null) {
-                out.add(MdBlock.Code(code!!.joinToString("\n")))
-                code = null
-            } else {
-                flushPara(); flushTable(); code = mutableListOf()
-            }
-            continue
-        }
-        if (code != null) {
-            code!!.add(raw)
-            continue
-        }
-        if (line.isEmpty()) {
-            flushPara(); flushTable(); continue
-        }
-        if (line.startsWith("|") && line.endsWith("|") && line.length > 2) {
-            val cells = line.drop(1).dropLast(1).split("|").map { it.trim() }
-            val isSep = cells.all { c -> c.isNotEmpty() && c.all { it == '-' || it == ':' || it == ' ' } }
-            if (!isSep) {
-                flushPara()
-                table.add(cells)
-            }
-            continue
-        }
-        flushTable()
-        if (line == "---" || line == "***" || line == "___") {
-            flushPara(); out.add(MdBlock.Divider); continue
-        }
-        if (line.startsWith("#")) {
-            val level = line.takeWhile { it == '#' }.length
-            val rest = line.drop(level).trim()
-            if (level <= 6 && rest.isNotEmpty()) {
-                flushPara(); out.add(MdBlock.Heading(level, rest)); continue
-            }
-        }
-        if (line.startsWith("- ") || line.startsWith("* ") || line.startsWith("+ ")) {
-            flushPara(); out.add(MdBlock.Bullet(line.drop(2))); continue
-        }
-        if (line.startsWith("> ")) {
-            flushPara(); out.add(MdBlock.Quote(line.drop(2))); continue
-        }
-        val nm = numberedRe.find(line)
-        if (nm != null) {
-            flushPara()
-            out.add(MdBlock.Numbered(nm.groupValues[1], nm.groupValues[2]))
-            continue
-        }
-        para.add(line)
-    }
-    code?.let { out.add(MdBlock.Code(it.joinToString("\n"))) }
-    flushPara(); flushTable()
-    return out
 }
 
 @Composable
@@ -1476,12 +1364,22 @@ fun ConversationListScreen(store: Store, onOpen: (String) -> Unit, onSettings: (
     }
 }
 
+const val HELP_TEXT = "【第一次使用】\n点右上角齿轮进设置 → 添加服务商，填名字、sk（API Key）、接口地址，保存。再选聊天模型：点「获取模型列表」从列表里选，或手填模型名。回到聊天页就能聊了。\n\n【服务商】\n可以存多套 sk。设置里点一套就切换，聊天页右上角也能切。点铅笔编辑名字、sk 和接口地址，左滑（安卓点删除）可以删。接口地址填中转站域名就行，App 会自动补全。\n\n【聊天】\n回复是流式的，思考过程可以点开看。长按文字可以选中复制，自己发的也能选。退出聊天页面不会中断回复，回来就能看到。\n\n【发图片、视频、文件】\n点输入框左边的 + ：发照片让 AI 看图；发视频会截取画面给 AI 看，自己发的视频点开能播放；发文件可以读文本、PDF、Word、Excel、PPT 里的文字（安卓暂时只能读文本类文件）。\n\n【生成视频】\n不用点按钮，直接在聊天里打字说「生成一个视频：海边日落」，就按你这句话生成。想指定规格写在话里，比如「横屏，15 秒」，不写默认竖屏 10 秒。附一张图再说生成视频，那张图会作首帧。生成好的视频在聊天里点开播放，可以保存和分享。\n\n【生视频用哪套 sk】\n聊天和生视频可以用不同的服务商：设置 → 生视频 → 选视频服务商，再填那套里能生视频的模型，留空会自动识别。没有可用视频模型时，App 会直接回复「没有可用的视频模型」。注意：聊天模型（比如 gpt 系列）不能生视频，得是 sora、veo、kling、seedance 这类名字带 video 的模型。\n\n【系统提示词】\n设置 → 高级里填，比如「回我问题的时候记得叫我大王」。这是最高优先级指令，每一轮都会提醒模型遵守。\n\n【思考强度】\n自动：模型自己决定；不思考：最快；低/中/高：想得越久答得越细；拉满：想最久。模型不一定都认这个设置，不认就没效果。\n\n【对话管理】\n左上角返回对话列表，新建对话在列表页。长按对话可以改名、删除。打开旧对话会自动停在最新消息。\n\n【报错怎么办】\nApp 会把错误说成人话：sk 不对、余额不足、地址或模型名写错、太频繁、服务器忙、网络断开（开了代理时先关代理或把接口域名设直连试试）。\n\n【反馈与分享】\n设置 → 关于：点「反馈」提交问题，写清怎么复现；点「分享」把下载链接发给朋友。朋友下载后自签安装（免费签名 7 天，到期重签，数据不丢）。"
+
+object AppScope {
+val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+}
+
+object StreamHolder {
+val job = mutableStateOf<Job?>(null)
+}
+
 // MARK: - 聊天
 
 @Composable
 fun ChatScreen(store: Store, conversationID: String, onBack: () -> Unit, onSettings: () -> Unit) {
 val ctx = LocalContext.current
-val scope = rememberCoroutineScope()
+val scope = AppScope.scope
 val conversation = store.conversation(conversationID)
 val messages = conversation?.messages?: emptyList()
 
@@ -1491,7 +1389,7 @@ var pendingAttachments by remember { mutableStateOf<List<Attachment>>(emptyList(
 var loadingAttachments by remember { mutableStateOf(false)}
 var attachError by remember { mutableStateOf<String?>(null)}
 var errorText by remember { mutableStateOf<String?>(null)}
-var streamJob by remember { mutableStateOf<Job?>(null)}
+var streamJob by StreamHolder.job
 var lastUsage by remember { mutableStateOf<Pair<Int, Int>?>(null)}
 var lastFinish by remember { mutableStateOf<String?>(null)}
 var videoSize by remember { mutableStateOf("720x1280")}
@@ -2235,11 +2133,6 @@ fun MessageRow(message: ChatMessage, isStreaming: Boolean, onContinue: (() -> Un
             } else if (isStreaming && reasoning.isNullOrEmpty()) {
                 TypingDots()
             }
-            if (onContinue != null && !isStreaming) {
-                OutlinedButton(onClick = onContinue) {
-                    Text("↪ 接着写", fontSize = 12.sp)
-                }
-            }
         }
         if (!isUser) Spacer(Modifier.width(24.dp))
     }
@@ -2691,7 +2584,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                         .padding(vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("用哪套服务商生视频", modifier = Modifier.weight(1f))
+                    Text("视频服务商", modifier = Modifier.weight(1f))
                     Text(
                         (if (store.videoProviderID == null) "跟当前聊天同一套"
                         else store.videoProvider.name) + " ⌄",
@@ -2799,15 +2692,31 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                     }
                     ctx.startActivity(Intent.createChooser(intent, "分享"))
                 }) { Text("分享") }
+                TextButton(onClick = { showHelp = true }) { Text("📖 说明") }
                 Row(Modifier.fillMaxWidth()) {
                     Text("版本", modifier = Modifier.weight(1f))
-                    Text("1.6.5", color = Color.Gray)
+                    Text("1.6.13", color = Color.Gray)
                 }
             }
             Spacer(Modifier.height(24.dp))
         }
     }
 
+    var showHelp by remember { mutableStateOf(false) }
+    if (showHelp) {
+        AlertDialog(
+            onDismissRequest = { showHelp = false },
+            title = { Text("说明") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    Text(HELP_TEXT)
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showHelp = false }) { Text("知道了") }
+            }
+        )
+    }
     if (addingProvider) {
         ProviderEditDialog(store, null, onDismiss = { addingProvider = false }) {
             models = emptyList()
@@ -2871,7 +2780,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
     if (pickVideoProvider) {
         AlertDialog(
             onDismissRequest = { pickVideoProvider = false },
-            title = { Text("用哪套服务商生视频") },
+            title = { Text("视频服务商") },
             text = {
                 Column(Modifier.verticalScroll(rememberScrollState())) {
                     TextButton(onClick = {
