@@ -1749,7 +1749,7 @@ fun ConversationListScreen(store: Store, onOpen: (String) -> Unit, onSettings: (
     }
 }
 
-const val HELP_TEXT = "【第一次使用】
+const val HELP_TEXT = """【第一次使用】
 点右上角齿轮进设置 → 添加服务商，填名字、sk（API Key）、接口地址，保存。再选聊天模型：点「获取模型列表」从列表里选，或手填模型名。回到聊天页就能聊了。
 
 【服务商】
@@ -1783,7 +1783,7 @@ const val HELP_TEXT = "【第一次使用】
 App 会把错误说成人话：sk 不对、余额不足、地址或模型名写错、太频繁、服务器忙、网络断开（开了代理时先关代理或把接口域名设直连试试）。
 
 【反馈与分享】
-设置 → 关于：点「反馈」提交问题，写清怎么复现；点「分享」把下载链接发给朋友。"
+设置 → 关于：点「反馈」提交问题，写清怎么复现；点「分享」把下载链接发给朋友。"""
 
 object AppScope {
 val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -3330,7 +3330,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 TextButton(onClick = { showHelp = true }) { Text("说明") }
                 Row(Modifier.fillMaxWidth()) {
                     Text("版本", modifier = Modifier.weight(1f))
-                    Text("1.6.34", color = Color.Gray)
+                    Text("1.6.35", color = Color.Gray)
                 }
             }
             Spacer(Modifier.height(24.dp))
