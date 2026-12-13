@@ -552,7 +552,7 @@ enum ImageModelPicker {
         for kw in keywords {
             let cands = models.filter { $0.lowercased().contains(kw) }
             if !cands.isEmpty {
-                return cands.max { versionKey($0) < versionKey($1) }
+                return cands.max { (versionKey($0).first ?? 0, versionKey($0).dropFirst().first ?? 0) < (versionKey($1).first ?? 0, versionKey($1).dropFirst().first ?? 0) }
             }
         }
         return nil

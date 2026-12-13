@@ -916,7 +916,7 @@ Regex("[0-9]+(\\.[0-9]+)?").findAll(name).map { it.value.toDouble() }.toList()
 }
 
 object VideoModelPicker {
-    private val keywords = listOf(
+    val keywords = listOf(
         "sora", "veo", "kling", "runway", "pika", "luma", "hailuo",
         "minimax-video", "wan2", "wanx", "cogvideo", "hunyuanvideo",
         "seedance", "vidu", "video"
@@ -3058,7 +3058,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 TextButton(onClick = { showHelp = true }) { Text("📖 说明") }
                 Row(Modifier.fillMaxWidth()) {
                     Text("版本", modifier = Modifier.weight(1f))
-                    Text("1.6.28", color = Color.Gray)
+                    Text("1.6.29", color = Color.Gray)
                 }
             }
             Spacer(Modifier.height(24.dp))
