@@ -137,6 +137,7 @@ struct Attachment: Identifiable, Codable, Equatable {
     var text: String? = nil
     var frames: [Data]? = nil
     var note: String? = nil
+    var videoFile: String? = nil   // 自己发的视频原文件，存在 App 里可点开播放
 }
 
 struct Conversation: Identifiable, Codable, Equatable {
@@ -647,8 +648,8 @@ enum VideoFiles {
         try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
         return d
     }
-    static func save(_ data: Data) throws -> String {
-        let name = UUID().uuidString + ".mp4"
+    static func save(_ data: Data, ext: String = "mp4") throws -> String {
+        let name = UUID().uuidString + "." + ext
         try data.write(to: dir.appendingPathComponent(name))
         return name
     }
@@ -882,8 +883,13 @@ enum AttachmentLoader {
             }
         }
         guard !frames.isEmpty else { throw APIError(message: "视频画面截不出来：\(name)") }
+        var saved: String? = nil
+        if let data = try? Data(contentsOf: url), data.count < 200 * 1024 * 1024 {
+            saved = try? VideoFiles.save(data, ext: url.pathExtension.isEmpty ? "mp4" : url.pathExtension)
+        }
         return Attachment(name: name, kind: "video", frames: frames,
-                          note: "时长约 \(Int(seconds.rounded())) 秒，均匀截了 \(frames.count) 张画面，声音没有分析")
+                          note: "时长约 \(Int(seconds.rounded())) 秒，均匀截了 \(frames.count) 张画面，声音没有分析",
+                          videoFile: saved)
     }
 }
 
@@ -1089,6 +1095,7 @@ enum OfficeReader {
 struct AttachmentChip: View {
     let attachment: Attachment
     var onRemove: (() -> Void)? = nil
+    @State private var showPlayer = false
 
     var body: some View {
         HStack(spacing: 6) {
@@ -1121,6 +1128,17 @@ struct AttachmentChip: View {
         .padding(6)
         .frame(maxWidth: 240, alignment: .leading)
         .glassSurface(cornerRadius: 14)
+        .contentShape(RoundedRectangle(cornerRadius: 14))
+        .onTapGesture {
+            if attachment.videoFile != nil { showPlayer = true }
+        }
+        .sheet(isPresented: $showPlayer) {
+            if let f = attachment.videoFile {
+                VideoPlayer(player: AVPlayer(url: VideoFiles.url(f)))
+                    .ignoresSafeArea()
+                    .onDisappear { showPlayer = false }
+            }
+        }
     }
 }
 
