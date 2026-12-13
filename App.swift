@@ -1830,7 +1830,7 @@ struct ChatView: View {
             var pendingContent = ""
             var pendingReasoning = ""
             var lastFlush = Date.distantPast
-            func flush(force: Bool = false) {
+            @MainActor func flush(force: Bool = false) {
                 guard force || Date().timeIntervalSince(lastFlush) > 0.12 else { return }
                 guard !pendingContent.isEmpty || !pendingReasoning.isEmpty else { return }
                 let c = pendingContent, r = pendingReasoning
