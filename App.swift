@@ -2253,6 +2253,7 @@ struct MessageRow: View, Equatable {
                     Group {
                         if isUser {
                             Text(Self.render(message.content))
+                                .tint(.white)
                                 .textSelection(.enabled)
                                 .padding(.horizontal, 14)
                                 .padding(.vertical, 10)
@@ -2277,7 +2278,13 @@ struct MessageRow: View, Equatable {
     }
 
     static func render(_ s: String) -> AttributedString {
-        MarkdownText.inline(s)
+        // 用户气泡是蓝底，链接不能再是蓝色：去掉链接色，改白色下划线
+        var a = MarkdownText.inline(s)
+        for run in a.runs where run.link != nil {
+            a[run.range].link = nil
+            a[run.range].underlineStyle = .single
+        }
+        return a
     }
 
     static func renderOld(_ s: String) -> AttributedString {
@@ -2334,30 +2341,14 @@ struct ProviderEditView: View {
                         }
                         .buttonStyle(.borderless)
                     }
-                    Button("从剪贴板粘贴") {
-                        if let s = UIPasteboard.general.string { key = s.trimmed }
-                    }
-                } header: { Text("API Key（sk）") } footer: {
-                    Text("只保存在这台手机的钥匙串里。")
-                }
+                } header: { Text("API Key（sk）") }
 
                 Section {
                     TextField("https://api.openai.com/v1", text: $baseURL)
                         .keyboardType(.URL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack {
-                            ForEach(presets, id: \.0) { p in
-                                Button(p.0) { baseURL = p.1 }
-                                    .buttonStyle(.bordered)
-                                    .font(.caption)
-                            }
-                        }
-                    }
-                } header: { Text("接口地址") } footer: {
-                    Text("支持所有 OpenAI 兼容接口（中转站一般填域名就行）。")
-                }
+                } header: { Text("接口地址") }
             }
             .navigationTitle(provider == nil ? "添加服务商" : "编辑服务商")
             .navigationBarTitleDisplayMode(.inline)

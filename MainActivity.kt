@@ -2532,11 +2532,6 @@ fun ProviderEditDialog(
                             Text(if (showKey) "隐藏" else "显示")
                         }
                     }
-                    TextButton(onClick = {
-                        val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        val text = cm.primaryClip?.getItemAt(0)?.coerceToText(ctx)?.toString()
-                        if (!text.isNullOrEmpty()) key = text.trimmed()
-                    }) { Text("从剪贴板粘贴") }
                 }
                 Column {
                     OutlinedTextField(
@@ -2547,17 +2542,6 @@ fun ProviderEditDialog(
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
                         modifier = Modifier.fillMaxWidth()
                     )
-                    Spacer(Modifier.height(8.dp))
-                    Row(
-                        Modifier.horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        for ((label, url) in PRESETS) {
-                            OutlinedButton(onClick = { baseURL = url }) {
-                                Text(label, fontSize = 12.sp)
-                            }
-                        }
-                    }
                 }
             }
         },
@@ -2885,7 +2869,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 TextButton(onClick = { showHelp = true }) { Text("📖 说明") }
                 Row(Modifier.fillMaxWidth()) {
                     Text("版本", modifier = Modifier.weight(1f))
-                    Text("1.6.23", color = Color.Gray)
+                    Text("1.6.25", color = Color.Gray)
                 }
             }
             Spacer(Modifier.height(24.dp))
