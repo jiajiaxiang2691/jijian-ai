@@ -1300,7 +1300,7 @@ fun MarkdownText(text: String, color: Color = if (AppDarkMode) Color(0xFFF2F2F2)
                                     .padding(vertical = 5.dp),
                                 horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                for (cell in row) {
+                                row.forEach { cell ->
                                     Text(
                                         inlineMarkdown(cell),
                                         color = color,
@@ -3294,7 +3294,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 TextButton(onClick = { showHelp = true }) { Text("📖 说明") }
                 Row(Modifier.fillMaxWidth()) {
                     Text("版本", modifier = Modifier.weight(1f))
-                    Text("1.6.32", color = Color.Gray)
+                    Text("1.6.33", color = Color.Gray)
                 }
             }
             Spacer(Modifier.height(24.dp))
