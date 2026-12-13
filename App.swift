@@ -2433,7 +2433,7 @@ struct SettingsView: View {
                 }
 
                 Section {
-                    Picker("用哪套服务商生视频", selection: videoProviderBinding) {
+                    Picker("视频服务商", selection: videoProviderBinding) {
                         Text("跟当前聊天同一套").tag(UUID?.none)
                         ForEach(settings.providers) { p in
                             Text(p.name).tag(UUID?.some(p.id))
