@@ -484,6 +484,19 @@ struct APIClient {
 
 // MARK: - Video generation
 
+enum VideoModelPicker {
+    static let keywords = ["sora", "veo", "kling", "runway", "pika", "luma", "hailuo",
+                           "minimax-video", "wan2", "wanx", "cogvideo", "hunyuanvideo",
+                           "seedance", "vidu", "video"]
+    /// 从模型列表里挑第一个像生视频模型的；挑不到返回 nil
+    static func pick(from models: [String]) -> String? {
+        for kw in keywords {
+            if let m = models.first(where: { $0.lowercased().contains(kw) }) { return m }
+        }
+        return nil
+    }
+}
+
 struct VideoJob {
     var id: String
     var status: String
@@ -1447,7 +1460,7 @@ struct ChatView: View {
                 }
                 .padding(.horizontal, 12)
                 Text(settings.videoModel.trimmed.isEmpty
-                     ? "还没选生视频模型：去设置 → 生视频模型，填这套 sk 里能生视频的模型名"
+                     ? "没指定生视频模型，发送时会自动识别这套 sk 里能生视频的模型"
                      : "模型：\(settings.videoModel)\(images.isEmpty ? "" : " · 已附图，将作首帧")")
                     .font(.caption2).foregroundColor(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -1567,11 +1580,6 @@ struct ChatView: View {
         if videoMode {
             guard !text.isEmpty else { return }
             guard !settings.trimmedKey.isEmpty else { showSettings = true; return }
-            if settings.videoModel.trimmed.isEmpty {
-                attachError = "先去设置里填生视频模型（设置 → 生视频模型）"
-                showSettings = true
-                return
-            }
             sendVideo(prompt: text)
             return
         }
@@ -1614,12 +1622,26 @@ struct ChatView: View {
         store.save()
 
         let client = APIClient(baseURL: settings.baseURL, apiKey: settings.trimmedKey)
-        let model = settings.videoModel.trimmed
+        let chosen = settings.videoModel.trimmed
+        let chatModel = settings.model.trimmed
         let size = videoSize
         let seconds = videoSeconds
 
         streamTask = Task {
             do {
+                var model = chosen
+                if model.isEmpty {
+                    updateMessage(replyID) { $0.content = "正在自动识别这套 sk 里能生视频的模型…" }
+                    let list = (try? await client.listModels()) ?? []
+                    if let found = VideoModelPicker.pick(from: list) {
+                        model = found
+                        settings.videoModel = found
+                        updateMessage(replyID) { $0.content = "识别到生视频模型 \(found)，正在生成…一般要 1～5 分钟，别关 App。" }
+                    } else {
+                        model = chatModel
+                        updateMessage(replyID) { $0.content = "这套 sk 的 \(list.count) 个模型里没找到专用生视频模型，改用聊天模型 \(chatModel) 直接要视频…" }
+                    }
+                }
                 var job = try await client.createVideo(model: model, prompt: prompt, size: size,
                                                        seconds: seconds, image: firstFrame)
                 let started = Date()
