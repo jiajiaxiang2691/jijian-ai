@@ -2427,6 +2427,25 @@ struct SettingsView: View {
                         Button("清空所有对话", role: .destructive) { confirmClear = true }
                     }
                 }
+
+                Section {
+                    Link(destination: URL(string: "https://github.com/jiajiaxiang2691/jijian-ai/issues/new")!) {
+                        Label("反馈问题（帮我找 BUG）", systemImage: "ladybug")
+                    }
+                    ShareLink(item: URL(string: "https://github.com/jiajiaxiang2691/jijian-ai/releases/latest")!) {
+                        Label("分享下载链接给朋友", systemImage: "square.and.arrow.up")
+                    }
+                    HStack {
+                        Text("版本")
+                        Spacer()
+                        Text(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "")
+                            .foregroundColor(.secondary)
+                    }
+                } header: {
+                    Text("关于")
+                } footer: {
+                    Text("朋友下载后需要自签安装（AltStore / Sideloadly，免费签名 7 天）。遇到问题点上面反馈，写清怎么复现就行。")
+                }
             }
             .scrollContentBackground(.hidden)
             .background { AppBackdrop() }
