@@ -1756,7 +1756,7 @@ struct ChatView: View {
 
         let client = APIClient(baseURL: settings.baseURL, apiKey: settings.trimmedKey)
         let model = settings.model.trimmed
-        let temp: Double? = settings.useTemperature ? settings.temperature : nil
+        let temp: Double? = nil
 
         streamTask = Task {
             do {
@@ -2084,15 +2084,6 @@ struct SettingsView: View {
                         Text("中").tag("medium")
                         Text("高").tag("high")
                         Text("拉满").tag("max")
-                    }
-                    Toggle("自定义温度", isOn: $settings.useTemperature)
-                    if settings.useTemperature {
-                        HStack {
-                            Slider(value: $settings.temperature, in: 0...2, step: 0.1)
-                            Text(String(format: "%.1f", settings.temperature))
-                                .monospacedDigit()
-                                .frame(width: 36)
-                        }
                     }
                 } header: {
                     Text("高级")
