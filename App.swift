@@ -33,6 +33,16 @@ struct AppBackdrop: View {
 }
 
 extension View {
+    @ViewBuilder func bottomAnchored() -> some View {
+        if #available(iOS 17.0, *) {
+            self.defaultScrollAnchor(.bottom)
+        } else {
+            self
+        }
+    }
+}
+
+extension View {
     /// 液态玻璃：iOS 26 用系统 glassEffect，老系统用毛玻璃材质
     @ViewBuilder
     func glassSurface(cornerRadius: CGFloat = 18, tint: Color? = nil) -> some View {
@@ -1332,13 +1342,21 @@ struct ChatView: View {
                     .padding()
                 }
                 .scrollDismissesKeyboard(.interactively)
+                .bottomAnchored()
                 .onChange(of: conversation?.messages.last?.content) { _ in
                     proxy.scrollTo("bottom", anchor: .bottom)
                 }
                 .onChange(of: conversation?.messages.count) { _ in
                     withAnimation { proxy.scrollTo("bottom", anchor: .bottom) }
                 }
-                .onAppear { proxy.scrollTo("bottom", anchor: .bottom) }
+                .onAppear {
+                    // 打开旧对话直接停在最新消息：等布局算完多滚几次
+                    for delay in [0.0, 0.15, 0.4, 0.8] {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                            proxy.scrollTo("bottom", anchor: .bottom)
+                        }
+                    }
+                }
                 .onChange(of: inputFocused) { focused in
                     if focused {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
