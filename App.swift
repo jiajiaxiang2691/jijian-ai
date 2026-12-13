@@ -2053,6 +2053,7 @@ struct MessageRow: View {
                     Group {
                         if isUser {
                             Text(Self.render(message.content))
+                                .textSelection(.enabled)
                                 .padding(.horizontal, 14)
                                 .padding(.vertical, 10)
                                 .foregroundColor(.white)
