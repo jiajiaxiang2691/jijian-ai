@@ -94,6 +94,10 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TextField
+import androidx.compose.material3.TextFieldDefaults
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -1273,7 +1277,7 @@ fun MarkdownText(text: String, color: Color = if (AppDarkMode) Color(0xFFF2F2F2)
                             Modifier
                                 .width(3.dp)
                                 .heightIn(min = 20.dp)
-                                .background(Color(0xFF2563EB), RoundedCornerShape(2.dp))
+                                .background(Color(0xFF007AFF), RoundedCornerShape(2.dp))
                         )
                         Spacer(Modifier.width(8.dp))
                         Text(inlineMarkdown(block.text), color = Color.Gray, fontSize = 16.sp)
@@ -1637,33 +1641,40 @@ fun ConversationListScreen(store: Store, onOpen: (String) -> Unit, onSettings: (
         Row(
             Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
+                .padding(horizontal = 16.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                "⚙", fontSize = 22.sp,
+                "⚙", fontSize = 22.sp, color = Color(0xFF007AFF),
                 modifier = Modifier
-                    .glass(19)
                     .clickable { onSettings() }
-                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                    .padding(4.dp)
             )
+            Spacer(Modifier.weight(1f))
             Text(
-                "极简AI", fontSize = 20.sp, fontWeight = FontWeight.Bold,
-                modifier = Modifier.weight(1f),
-                textAlign = androidx.compose.ui.text.style.TextAlign.Center
-            )
-            Text(
-                "✎", fontSize = 20.sp,
+                "✎", fontSize = 22.sp, color = Color(0xFF007AFF),
                 modifier = Modifier
-                    .glass(19)
                     .clickable { onOpen(store.newConversation().id) }
-                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                    .padding(4.dp)
             )
         }
+        Text(
+            "极简AI", fontSize = 34.sp, fontWeight = FontWeight.Bold,
+            modifier = Modifier.padding(start = 16.dp, top = 2.dp, bottom = 8.dp)
+        )
         if (store.conversations.isEmpty()) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text("💬", fontSize = 40.sp)
+                    Box(Modifier.size(56.dp)) {
+                        Box(
+                            Modifier.size(38.dp).align(Alignment.TopStart)
+                                .border(2.dp, Color.Gray, RoundedCornerShape(12.dp))
+                        )
+                        Box(
+                            Modifier.size(38.dp).align(Alignment.BottomEnd)
+                                .border(2.dp, Color.Gray, RoundedCornerShape(12.dp))
+                        )
+                    }
                     Spacer(Modifier.height(10.dp))
                     Text(
                         if (store.isReady) "点右上角开始新对话" else "先点左上角齿轮，填上你的 sk",
@@ -1672,30 +1683,33 @@ fun ConversationListScreen(store: Store, onOpen: (String) -> Unit, onSettings: (
                 }
             }
         } else {
-            LazyColumn(
-                Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(12.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
+            LazyColumn(Modifier.fillMaxSize()) {
                 items(store.conversations, key = { it.id }) { c ->
-                    Column(
+                    Row(
                         Modifier
                             .fillMaxWidth()
-                            .glass(16)
                             .combinedClickable(
                                 onClick = { onOpen(c.id) },
                                 onLongClick = { menuFor = c }
                             )
-                            .padding(14.dp)
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(c.title, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        val last = c.messages.lastOrNull()?.content
-                        Text(
-                            if (!last.isNullOrEmpty()) last else "空对话",
-                            fontSize = 12.sp, color = Color.Gray,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis
-                        )
+                        Column(Modifier.weight(1f)) {
+                            Text(c.title, fontSize = 17.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            val last = c.messages.lastOrNull()?.content
+                            Text(
+                                if (!last.isNullOrEmpty()) last else "空对话",
+                                fontSize = 12.sp, color = Color.Gray,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Text("›", fontSize = 20.sp, color = Color.Gray.copy(alpha = 0.6f))
                     }
+                    HorizontalDivider(
+                        Modifier.padding(start = 16.dp),
+                        color = Color.Gray.copy(alpha = 0.25f), thickness = 0.5.dp
+                    )
                 }
             }
         }
@@ -1749,41 +1763,20 @@ fun ConversationListScreen(store: Store, onOpen: (String) -> Unit, onSettings: (
     }
 }
 
-const val HELP_TEXT = """【第一次使用】
-点右上角齿轮进设置 → 添加服务商，填名字、sk（API Key）、接口地址，保存。再选聊天模型：点「获取模型列表」从列表里选，或手填模型名。回到聊天页就能聊了。
-
-【服务商】
-可以存多套 sk。设置里点一套就切换，聊天页右上角也能切。点铅笔编辑名字、sk 和接口地址，左滑可以删。接口地址填中转站域名就行，App 会自动补全。
-
-【聊天】
-回复是流式的，思考过程可以点开看。长按文字可以选中复制，自己发的也能选。退出聊天页面不会中断回复，回来就能看到。键盘开着时点一下聊天背景，键盘自动收起。
-
-【发图片、视频、文件】
-点输入框左边的 + ：发照片让 AI 看图；发视频会截取画面给 AI 看，自己发的视频点开能播放；发文件可以读文本、PDF、Word、Excel、PPT 里的文字。
-
-【打开链接】
-直接把链接发给 AI，App 会先打开网页把内容读给它，再回答你。需要提取码的下载页只能读到页面信息，下不了文件。
-
-【生成图片】
-不用点按钮，直接打字说「生成一张图片：粉色的小猪」，App 自动在所有服务商里找能生图的模型。生成好的图片长按可以保存到相册和分享。没有可用图片模型时，App 会直接回复「没有可用的图片模型」。
-
-【生成视频】
-直接打字说「生成一个视频：海边日落」，App 自动在所有服务商里找能生视频的模型。想指定规格写在话里，比如「横屏，15 秒」，不写默认竖屏 10 秒。附一张图再说生成视频，那张图会作首帧。生成好的视频点开播放，可以保存和分享。没有可用视频模型时，App 会直接回复「没有可用的视频模型」。
-
-【系统提示词】
-设置 → 高级里填，比如「回我问题的时候记得叫我大王」。这是最高优先级指令，每一轮都会提醒模型遵守。
-
-【思考强度】
-自动：模型自己决定；不思考：最快；低/中/高：想得越久答得越细；拉满：想最久。模型不一定都认这个设置，不认就没效果。
-
-【对话管理】
-主页从左往右划进设置，从右往左划新开一个聊天。长按对话可以改名、删除。打开旧对话会自动停在最新消息。
-
-【报错怎么办】
-App 会把错误说成人话：sk 不对、余额不足、地址或模型名写错、太频繁、服务器忙、网络断开（开了代理时先关代理或把接口域名设直连试试）。
-
-【反馈与分享】
-设置 → 关于：点「反馈」提交问题，写清怎么复现；点「分享」把下载链接发给朋友。"""
+val HELP_SECTIONS = listOf(
+    "第一次使用" to "点右上角齿轮进设置 → 添加服务商，填名字、sk（API Key）、接口地址，保存。再选聊天模型：点「获取模型列表」从列表里选，或手填模型名。回到聊天页就能聊了。",
+    "服务商" to "可以存多套 sk。设置里点一套就切换，聊天页右上角也能切。点铅笔编辑名字、sk 和接口地址，左滑可以删。接口地址填中转站域名就行，App 会自动补全。",
+    "聊天" to "回复是流式的，思考过程可以点开看。长按文字可以选中复制，自己发的也能选。退出聊天页面不会中断回复，回来就能看到。键盘开着时点一下聊天背景，键盘自动收起。",
+    "发图片、视频、文件" to "点输入框左边的 + ：发照片让 AI 看图；发视频会截取画面给 AI 看，自己发的视频点开能播放；发文件可以读文本、PDF、Word、Excel、PPT 里的文字。",
+    "打开链接" to "直接把链接发给 AI，App 会先打开网页把内容读给它，再回答你。需要提取码的下载页只能读到页面信息，下不了文件。",
+    "生成图片" to "不用点按钮，直接打字说「生成一张图片：粉色的小猪」，App 自动在所有服务商里找能生图的模型。生成好的图片长按可以保存到相册和分享。没有可用图片模型时，App 会直接回复「没有可用的图片模型」。",
+    "生成视频" to "直接打字说「生成一个视频：海边日落」，App 自动在所有服务商里找能生视频的模型。想指定规格写在话里，比如「横屏，15 秒」，不写默认竖屏 10 秒。附一张图再说生成视频，那张图会作首帧。生成好的视频点开播放，可以保存和分享。没有可用视频模型时，App 会直接回复「没有可用的视频模型」。",
+    "系统提示词" to "设置 → 高级里填，比如「回我问题的时候记得叫我大王」。这是最高优先级指令，每一轮都会提醒模型遵守。",
+    "思考强度" to "自动：模型自己决定；不思考：最快；低/中/高：想得越久答得越细；拉满：想最久。模型不一定都认这个设置，不认就没效果。",
+    "对话管理" to "主页从左往右划进设置，从右往左划新开一个聊天。长按对话可以改名、删除。打开旧对话会自动停在最新消息。",
+    "报错怎么办" to "App 会把错误说成人话：sk 不对、余额不足、地址或模型名写错、太频繁、服务器忙、网络断开（开了代理时先关代理或把接口域名设直连试试）。",
+    "反馈与分享" to "设置 → 关于：点「反馈」提交问题，写清怎么复现；点「分享」把下载链接发给朋友。"
+)
 
 object AppScope {
 val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -2367,11 +2360,10 @@ Modifier
 verticalAlignment = Alignment.CenterVertically
 ) {
 Text(
-"‹", fontSize = 26.sp,
+"‹", fontSize = 30.sp, color = Color(0xFF007AFF),
 modifier = Modifier
-.glass(19)
 .clickable { onBack()}
-.padding(horizontal = 14.dp, vertical = 2.dp)
+.padding(horizontal = 6.dp)
 )
 Text(
 conversation?.title?: "对话",
@@ -2383,12 +2375,11 @@ modifier = Modifier
 textAlign = androidx.compose.ui.text.style.TextAlign.Center
 )
 Text(
-"${store.active.name} ⌄", fontSize = 14.sp,
+"${store.active.name} ⌄", fontSize = 15.sp, color = Color(0xFF007AFF),
 maxLines = 1,
 modifier = Modifier
-.glass(19)
 .clickable { showProviderMenu = true}
-.padding(horizontal = 12.dp, vertical = 8.dp)
+.padding(horizontal = 6.dp, vertical = 6.dp)
 )
 }
 
@@ -2446,7 +2437,7 @@ Modifier
 .border(0.5.dp, Color.Red.copy(alpha = 0.35f), RoundedCornerShape(16.dp))
 .padding(12.dp)
 ) {
-Text("⚠ 出错了", color = Color.Red, fontWeight = FontWeight.SemiBold)
+Text("出错了", color = Color.Red, fontWeight = FontWeight.SemiBold)
 Spacer(Modifier.height(6.dp))
 SelectionContainer {
 Text(errorText?: "", fontSize = 13.sp)
@@ -2525,7 +2516,7 @@ Spacer(Modifier.height(6.dp))
 Row(verticalAlignment = Alignment.Bottom, modifier = Modifier.animateContentSize()) {
 val hasContent = input.trimmed().isNotEmpty() || images.isNotEmpty() ||
 pendingAttachments.isNotEmpty()
-OutlinedTextField(
+TextField(
 value = input,
 onValueChange = { input = it},
 placeholder = { Text("发消息…")},
@@ -2533,7 +2524,14 @@ modifier = Modifier
 .weight(1f)
 .heightIn(max = 150.dp),
 shape = RoundedCornerShape(22.dp),
-maxLines = 6
+maxLines = 6,
+colors = TextFieldDefaults.colors(
+focusedContainerColor = if (AppDarkMode) Color.White.copy(alpha = 0.14f) else Color.White.copy(alpha = 0.6f),
+unfocusedContainerColor = if (AppDarkMode) Color.White.copy(alpha = 0.12f) else Color.White.copy(alpha = 0.55f),
+focusedIndicatorColor = Color.Transparent,
+unfocusedIndicatorColor = Color.Transparent,
+disabledIndicatorColor = Color.Transparent
+)
 )
 Spacer(Modifier.width(8.dp))
 AnimatedContent(
@@ -2550,36 +2548,30 @@ label = "action"
 ) { state ->
 when (state) {
 "stop" -> {
-Text(
-"■", fontSize = 16.sp,
-modifier = Modifier
-.glass(19)
-.clickable { streamJob?.cancel()}
-.padding(horizontal = 13.dp, vertical = 10.dp)
-)
+Box(
+Modifier.size(38.dp).glass(19).clickable { streamJob?.cancel() },
+contentAlignment = Alignment.Center
+) { Text("■", fontSize = 14.sp) }
 } "send" -> {
 val canSend = !loadingAttachments
-Text(
-"↑", fontSize = 18.sp, fontWeight = FontWeight.Bold,
-color = if (canSend) Color.White else Color.Gray,
-modifier = Modifier
+Box(
+Modifier.size(38.dp)
 .background(
-if (canSend) UserGradient else Brush.linearGradient(
-listOf(Color.LightGray, Color.LightGray)
-),
+if (canSend) Brush.linearGradient(listOf(Color(0xFF007AFF), Color(0xFFAF52DE)))
+else Brush.linearGradient(listOf(Color.LightGray, Color.LightGray)),
 CircleShape
 )
-.clickable(enabled = canSend) { send()}
-.padding(horizontal = 14.dp, vertical = 9.dp)
-)
+.clickable(enabled = canSend) { send() },
+contentAlignment = Alignment.Center
+) {
+Text("↑", fontSize = 18.sp, fontWeight = FontWeight.Bold,
+color = if (canSend) Color.White else Color.Gray)
+}
 } else -> {
-Text(
-"＋", fontSize = 20.sp, color = Color(0xFF2563EB),
-modifier = Modifier
-.glass(19)
-.clickable { showPlusMenu = true}
-.padding(horizontal = 12.dp, vertical = 8.dp)
-)
+Box(
+Modifier.size(38.dp).glass(19).clickable { showPlusMenu = true },
+contentAlignment = Alignment.Center
+) { Text("＋", fontSize = 20.sp) }
 }
 }
 }
@@ -2631,7 +2623,7 @@ HorizontalDivider()
 TextButton(onClick = {
 showProviderMenu = false
 onSettings()
-}) { Text("⚙ 管理服务商")}
+}) { Text("管理服务商")}
 }
 },
 confirmButton = {
@@ -2706,7 +2698,7 @@ fun MessageRow(message: ChatMessage, isStreaming: Boolean, onContinue: (() -> Un
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            "🧠 " + if (message.content.isEmpty() && isStreaming) "思考中…" else "思考过程",
+                            if (message.content.isEmpty() && isStreaming) "思考中…" else "思考过程",
                             fontSize = 13.sp, color = Color.Gray,
                             modifier = Modifier.weight(1f)
                         )
@@ -2786,7 +2778,7 @@ fun AttachmentChip(attachment: Attachment, onRemove: (() -> Unit)?) {
             }
         } else {
             Text(
-                "📄", fontSize = 20.sp,
+                "▤", fontSize = 20.sp, color = Color.Gray,
                 modifier = Modifier
                     .size(36.dp)
                     .padding(top = 4.dp),
@@ -2985,113 +2977,158 @@ fun ProviderEditDialog(
     onDismiss: () -> Unit,
     onSaved: () -> Unit
 ) {
-    val ctx = LocalContext.current
     var name by remember { mutableStateOf(provider?.name ?: "") }
     var key by remember { mutableStateOf(provider?.let { store.keyFor(it) } ?: "") }
     var baseURL by remember { mutableStateOf(provider?.baseURL ?: "") }
     var showKey by remember { mutableStateOf(false) }
 
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(if (provider == null) "添加服务商" else "编辑服务商") },
-        text = {
-            Column(
-                Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                OutlinedTextField(
-                    value = name, onValueChange = { name = it },
-                    label = { Text("名字") },
-                    placeholder = { Text("给这一套起个名字，比如 DeepSeek") },
-                    singleLine = true, modifier = Modifier.fillMaxWidth()
-                )
-                Column {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        OutlinedTextField(
-                            value = key, onValueChange = { key = it },
-                            label = { Text("API Key（sk）") },
-                            placeholder = { Text("sk-...") },
-                            singleLine = true,
-                            visualTransformation = if (showKey) VisualTransformation.None
-                            else PasswordVisualTransformation(),
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                            modifier = Modifier.weight(1f)
-                        )
-                        TextButton(onClick = { showKey = !showKey }) {
-                            Text(if (showKey) "隐藏" else "显示")
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        AppBackdrop {
+            Column(Modifier.fillMaxSize()) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("取消", color = Color(0xFF007AFF), fontSize = 16.sp,
+                        modifier = Modifier.clickable { onDismiss() }.padding(4.dp))
+                    Text(
+                        if (provider == null) "添加服务商" else "编辑服务商",
+                        fontSize = 17.sp, fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f),
+                        textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                    )
+                    Text("保存", color = Color(0xFF007AFF), fontSize = 16.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.clickable {
+                            if (provider != null) {
+                                store.updateProvider(provider, name.trimmed(), baseURL.trimmed(), key.trimmed())
+                            } else {
+                                store.addProvider(name.trimmed(), baseURL.trimmed(), key.trimmed())
+                            }
+                            onSaved()
+                            onDismiss()
+                        }.padding(4.dp))
+                }
+                Column(
+                    Modifier.fillMaxSize().verticalScroll(rememberScrollState())
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(18.dp)
+                ) {
+                    SectionCard("名字") {
+                        PlainField(name, { name = it }, "给这一套起个名字，比如 DeepSeek")
+                    }
+                    SectionCard("API Key（sk）") {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box(Modifier.weight(1f)) {
+                                PlainField(
+                                    key, { key = it }, "sk-...",
+                                    password = !showKey
+                                )
+                            }
+                            Text(
+                                if (showKey) "◉" else "◎",
+                                color = Color(0xFF007AFF), fontSize = 18.sp,
+                                modifier = Modifier.clickable { showKey = !showKey }
+                                    .padding(horizontal = 8.dp)
+                            )
                         }
                     }
-                }
-                Column {
-                    OutlinedTextField(
-                        value = baseURL, onValueChange = { baseURL = it },
-                        label = { Text("接口地址") },
-                        placeholder = { Text("https://api.openai.com/v1") },
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
-                        modifier = Modifier.fillMaxWidth()
-                    )
+                    SectionCard("接口地址") {
+                        PlainField(baseURL, { baseURL = it }, "https://api.openai.com/v1")
+                    }
                 }
             }
-        },
-        confirmButton = {
-            TextButton(onClick = {
-                if (provider != null) {
-                    store.updateProvider(provider, name.trimmed(), baseURL.trimmed(), key.trimmed())
-                } else {
-                    store.addProvider(name.trimmed(), baseURL.trimmed(), key.trimmed())
-                }
-                onSaved()
-                onDismiss()
-            }) { Text("保存") }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("取消") }
         }
+    }
+}
+
+@Composable
+fun PlainField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    placeholder: String,
+    password: Boolean = false
+) {
+    TextField(
+        value = value, onValueChange = onValueChange,
+        placeholder = { Text(placeholder) },
+        singleLine = true,
+        visualTransformation = if (password) PasswordVisualTransformation()
+        else VisualTransformation.None,
+        keyboardOptions = KeyboardOptions(
+            keyboardType = if (password) KeyboardType.Password else KeyboardType.Text
+        ),
+        modifier = Modifier.fillMaxWidth(),
+        colors = TextFieldDefaults.colors(
+            focusedContainerColor = Color.Transparent,
+            unfocusedContainerColor = Color.Transparent,
+            focusedIndicatorColor = Color.Transparent,
+            unfocusedIndicatorColor = Color.Transparent,
+            disabledIndicatorColor = Color.Transparent
+        )
     )
 }
 
 @Composable
 fun ModelPickerDialog(models: List<String>, selected: String, onPick: (String) -> Unit, onDismiss: () -> Unit) {
     var query by remember { mutableStateOf("") }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("选择模型") },
-        text = {
-            Column {
-                OutlinedTextField(
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        AppBackdrop {
+            Column(Modifier.fillMaxSize()) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("‹", fontSize = 30.sp, color = Color(0xFF007AFF),
+                        modifier = Modifier.clickable { onDismiss() }.padding(horizontal = 6.dp))
+                    Text(
+                        "选择模型", fontSize = 17.sp, fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f),
+                        textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                    )
+                    Spacer(Modifier.width(30.dp))
+                }
+                TextField(
                     value = query, onValueChange = { query = it },
                     placeholder = { Text("搜索") },
-                    singleLine = true, modifier = Modifier.fillMaxWidth()
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp),
+                    shape = RoundedCornerShape(10.dp),
+                    colors = TextFieldDefaults.colors(
+                        focusedContainerColor = if (AppDarkMode) Color.White.copy(alpha = 0.14f) else Color.White.copy(alpha = 0.6f),
+                        unfocusedContainerColor = if (AppDarkMode) Color.White.copy(alpha = 0.12f) else Color.White.copy(alpha = 0.55f),
+                        focusedIndicatorColor = Color.Transparent,
+                        unfocusedIndicatorColor = Color.Transparent,
+                        disabledIndicatorColor = Color.Transparent
+                    )
                 )
                 Spacer(Modifier.height(8.dp))
-                LazyColumn(Modifier.heightIn(max = 420.dp)) {
-                    val filtered = models.filter {
-                        query.isEmpty() || it.contains(query, ignoreCase = true)
-                    }
+                val filtered = models.filter {
+                    query.isEmpty() || it.contains(query, ignoreCase = true)
+                }
+                LazyColumn(Modifier.fillMaxSize()) {
                     items(filtered, key = { it }) { m ->
                         Row(
-                            Modifier
-                                .fillMaxWidth()
+                            Modifier.fillMaxWidth()
                                 .clickable {
                                     onPick(m)
                                     onDismiss()
                                 }
-                                .padding(vertical = 10.dp),
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(m, modifier = Modifier.weight(1f), fontSize = 14.sp)
-                            if (m == selected) Text("✓", color = Color(0xFF2563EB))
+                            Text(m, modifier = Modifier.weight(1f), fontSize = 16.sp)
+                            if (m == selected) Text("✓", color = Color(0xFF007AFF), fontWeight = FontWeight.Bold)
                         }
-                        HorizontalDivider(color = Color.Black.copy(alpha = 0.06f))
+                        HorizontalDivider(
+                            Modifier.padding(start = 16.dp),
+                            color = Color.Gray.copy(alpha = 0.25f), thickness = 0.5.dp
+                        )
                     }
                 }
             }
-        },
-        confirmButton = {
-            TextButton(onClick = onDismiss) { Text("取消") }
         }
-    )
+    }
 }
 
 @Composable
@@ -3136,11 +3173,10 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 textAlign = androidx.compose.ui.text.style.TextAlign.Center
             )
             Text(
-                "完成", fontSize = 15.sp, color = Color(0xFF2563EB),
+                "完成", fontSize = 16.sp, color = Color(0xFF007AFF),
                 modifier = Modifier
-                    .glass(19)
                     .clickable { onDone() }
-                    .padding(horizontal = 14.dp, vertical = 7.dp)
+                    .padding(horizontal = 8.dp, vertical = 6.dp)
             )
         }
 
@@ -3166,7 +3202,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                     ) {
                         Text(
                             if (p.id == store.activeID) "✓" else "○",
-                            color = if (p.id == store.activeID) Color(0xFF2563EB) else Color.Gray,
+                            color = if (p.id == store.activeID) Color(0xFF007AFF) else Color.Gray,
                             fontSize = 18.sp
                         )
                         Spacer(Modifier.width(10.dp))
@@ -3179,14 +3215,14 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                             )
                         }
                         Text(
-                            "✎", color = Color(0xFF2563EB), fontSize = 17.sp,
+                            "✎", color = Color(0xFF007AFF), fontSize = 17.sp,
                             modifier = Modifier
                                 .clickable { editingProvider = p }
                                 .padding(horizontal = 8.dp, vertical = 4.dp)
                         )
                         if (store.providers.size > 1) {
                             Text(
-                                "🗑", fontSize = 15.sp,
+                                "✕", fontSize = 15.sp, color = Color.Red,
                                 modifier = Modifier
                                     .clickable { deletingProvider = p }
                                     .padding(horizontal = 8.dp, vertical = 4.dp)
@@ -3194,18 +3230,19 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                         }
                     }
                 }
-                TextButton(onClick = { addingProvider = true }) {
-                    Text("＋ 添加服务商", fontSize = 16.sp)
-                }
+                Text(
+                    "⊕ 添加服务商", fontSize = 16.sp, color = Color(0xFF007AFF),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { addingProvider = true }
+                        .padding(vertical = 8.dp)
+                )
             }
 
             SectionCard("聊天模型") {
-                OutlinedTextField(
-                    value = store.active.model,
-                    onValueChange = { v -> store.updateActive { it.copy(model = v) } },
-                    placeholder = { Text("模型名，比如 gpt-4o-mini") },
-                    singleLine = true, modifier = Modifier.fillMaxWidth()
-                )
+                PlainField(store.active.model,
+                    { v -> store.updateActive { it.copy(model = v) } },
+                    "模型名，比如 gpt-4o-mini")
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     TextButton(
                         enabled = !loadingModels,
@@ -3230,12 +3267,17 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                                 loadingModels = false
                             }
                         }
-                    ) { Text("获取模型列表") }
+                    ) { Text("获取模型列表", color = Color(0xFF007AFF)) }
                     if (loadingModels) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
                 }
                 if (models.isNotEmpty()) {
-                    TextButton(onClick = { pickChatModel = true }) {
-                        Text("从列表选（${models.size} 个）›")
+                    Row(
+                        Modifier.fillMaxWidth().clickable { pickChatModel = true }
+                            .padding(vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("从列表选（${models.size} 个）", color = Color(0xFF007AFF), modifier = Modifier.weight(1f))
+                        Text("›", fontSize = 20.sp, color = Color.Gray.copy(alpha = 0.6f))
                     }
                 }
             }
@@ -3267,7 +3309,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                                 testing = false
                             }
                         }
-                    ) { Text("测试连接") }
+                    ) { Text("测试连接", color = Color(0xFF007AFF)) }
                     if (testing) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
                 }
                 status?.let { s ->
@@ -3276,13 +3318,20 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
             }
 
             SectionCard("高级") {
-                OutlinedTextField(
+                TextField(
                     value = store.systemPrompt,
                     onValueChange = { store.updateSystemPrompt(it) },
                     placeholder = { Text("系统提示词（可不填）") },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(min = 80.dp)
+                        .heightIn(min = 80.dp),
+                    colors = TextFieldDefaults.colors(
+                        focusedContainerColor = Color.Transparent,
+                        unfocusedContainerColor = Color.Transparent,
+                        focusedIndicatorColor = Color.Transparent,
+                        unfocusedIndicatorColor = Color.Transparent,
+                        disabledIndicatorColor = Color.Transparent
+                    )
                 )
                 Row(
                     Modifier
@@ -3300,9 +3349,12 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
             }
 
             SectionCard("") {
-                TextButton(onClick = { confirmClear = true }) {
-                    Text("清空所有对话", color = Color.Red)
-                }
+                Text(
+                    "清空所有对话", color = Color.Red, fontSize = 16.sp,
+                    modifier = Modifier.fillMaxWidth()
+                        .clickable { confirmClear = true }
+                        .padding(vertical = 8.dp)
+                )
             }
 
             SectionCard("关于") {
@@ -3317,7 +3369,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                     } catch (e: Exception) {
                         Toast.makeText(ctx, "打不开浏览器", Toast.LENGTH_SHORT).show()
                     }
-                }) { Text("反馈") }
+                }) { Text("🐞  反馈", color = Color(0xFF007AFF)) }
                 TextButton(onClick = {
                     val intent = Intent(Intent.ACTION_SEND).apply {
                         type = "text/plain"
@@ -3327,11 +3379,11 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                         )
                     }
                     ctx.startActivity(Intent.createChooser(intent, "分享"))
-                }) { Text("分享") }
-                TextButton(onClick = { showHelp = true }) { Text("说明") }
+                }) { Text("⇪  分享", color = Color(0xFF007AFF)) }
+                TextButton(onClick = { showHelp = true }) { Text("▤  说明", color = Color(0xFF007AFF)) }
                 Row(Modifier.fillMaxWidth()) {
                     Text("版本", modifier = Modifier.weight(1f))
-                    Text("1.6.36", color = Color.Gray)
+                    Text("1.6.37", color = Color.Gray)
                 }
             }
             Spacer(Modifier.height(24.dp))
@@ -3339,18 +3391,37 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
     }
 
     if (showHelp) {
-        AlertDialog(
-            onDismissRequest = { showHelp = false },
-            title = { Text("说明") },
-            text = {
-                Column(Modifier.verticalScroll(rememberScrollState())) {
-                    Text(HELP_TEXT)
+        Dialog(onDismissRequest = { showHelp = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false)) {
+            AppBackdrop {
+                Column(Modifier.fillMaxSize()) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("‹", fontSize = 30.sp, color = Color(0xFF007AFF),
+                            modifier = Modifier.clickable { showHelp = false }
+                                .padding(horizontal = 6.dp))
+                        Text(
+                            "说明", fontSize = 17.sp, fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.weight(1f),
+                            textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                        )
+                        Spacer(Modifier.width(30.dp))
+                    }
+                    Column(
+                        Modifier.fillMaxSize().verticalScroll(rememberScrollState())
+                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(18.dp)
+                    ) {
+                        for ((title, body) in HELP_SECTIONS) {
+                            SectionCard(title) { Text(body, fontSize = 15.sp) }
+                        }
+                        Spacer(Modifier.height(24.dp))
+                    }
                 }
-            },
-            confirmButton = {
-                TextButton(onClick = { showHelp = false }) { Text("知道了") }
             }
-        )
+        }
     }
     if (addingProvider) {
         ProviderEditDialog(store, null, onDismiss = { addingProvider = false }) {
