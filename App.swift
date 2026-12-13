@@ -1980,6 +1980,7 @@ struct MessageRow: View {
     var onContinue: (() -> Void)? = nil
     let onDelete: () -> Void
     @State private var showReasoning = false
+    @State private var copied = false
 
     private var isUser: Bool { message.role == "user" }
 
@@ -2047,15 +2048,29 @@ struct MessageRow: View {
                                 .glassSurface(cornerRadius: 20)
                         }
                     }
-                        .contextMenu {
+                    if !isStreaming {
+                        HStack(spacing: 16) {
                             Button {
                                 UIPasteboard.general.string = message.content
-                            } label: { Label("复制", systemImage: "doc.on.doc") }
-                            if let regen = onRegenerate {
-                                Button { regen() } label: { Label("重新生成", systemImage: "arrow.clockwise") }
+                                copied = true
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { copied = false }
+                            } label: {
+                                Label(copied ? "已复制" : "复制",
+                                      systemImage: copied ? "checkmark" : "doc.on.doc")
+                                    .font(.caption)
                             }
-                            Button(role: .destructive) { onDelete() } label: { Label("删除", systemImage: "trash") }
+                            if let regen = onRegenerate {
+                                Button { regen() } label: {
+                                    Label("重新生成", systemImage: "arrow.clockwise").font(.caption)
+                                }
+                            }
+                            Button(role: .destructive) { onDelete() } label: {
+                                Label("删除", systemImage: "trash").font(.caption)
+                            }
                         }
+                        .foregroundColor(.secondary)
+                        .padding(.horizontal, 4)
+                    }
                 } else if isStreaming && (message.reasoning ?? "").isEmpty {
                     ProgressView().padding(10)
                 }
