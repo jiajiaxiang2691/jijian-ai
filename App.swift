@@ -1452,6 +1452,27 @@ struct ChatView: View {
         return total
     }
 
+    private var hasContent: Bool {
+        !input.trimmed.isEmpty || !images.isEmpty || !pendingAttachments.isEmpty
+    }
+
+    private var plusMenu: some View {
+        Menu {
+            Button { showPhotoPicker = true } label: {
+                Label("照片或视频", systemImage: "photo.on.rectangle")
+            }
+            Button { showFileImporter = true } label: {
+                Label("文件", systemImage: "doc")
+            }
+        } label: {
+            Image(systemName: "plus")
+                .font(.system(size: 17, weight: .semibold))
+                .frame(width: 38, height: 38)
+                .glassSurface(cornerRadius: 19)
+        }
+        .padding(.bottom, 2)
+    }
+
     private var inputBar: some View {
         VStack(spacing: 6) {
             if loadingAttachments {
@@ -1504,20 +1525,9 @@ struct ChatView: View {
                 }
             }
             HStack(alignment: .bottom, spacing: 8) {
-                Menu {
-                    Button { showPhotoPicker = true } label: {
-                        Label("照片或视频", systemImage: "photo.on.rectangle")
-                    }
-                    Button { showFileImporter = true } label: {
-                        Label("文件", systemImage: "doc")
-                    }
-                } label: {
-                    Image(systemName: "plus")
-                        .font(.system(size: 17, weight: .semibold))
-                        .frame(width: 38, height: 38)
-                        .glassSurface(cornerRadius: 19)
+                if hasContent || streamTask != nil {
+                    plusMenu
                 }
-                .padding(.bottom, 2)
                 TextField("发消息…", text: $input, axis: .vertical)
                     .focused($inputFocused)
                     .lineLimit(1...6)
@@ -1533,7 +1543,7 @@ struct ChatView: View {
                     .glassButton()
                     .clipShape(Circle())
                     .padding(.bottom, 2)
-                } else {
+                } else if hasContent {
                     Button { send() } label: {
                         Image(systemName: "arrow.up")
                             .font(.system(size: 16, weight: .bold))
@@ -1542,7 +1552,9 @@ struct ChatView: View {
                     .glassProminentButton()
                     .clipShape(Circle())
                     .padding(.bottom, 2)
-                    .disabled((input.trimmed.isEmpty && images.isEmpty && pendingAttachments.isEmpty) || loadingAttachments)
+                    .disabled(loadingAttachments)
+                } else {
+                    plusMenu
                 }
             }
             .padding(.horizontal, 10)
