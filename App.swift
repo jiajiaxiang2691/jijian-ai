@@ -696,7 +696,7 @@ enum OfficeReader {
     static func textRuns(_ xml: String) -> [String] {
         var out: [String] = []
         let ns = xml as NSString
-        if let re = try? NSRegularExpression(pattern: "<(?:\w+:)?t(?:\\s[^>]*)?>([^<]*)</(?:\w+:)?t>") {
+        if let re = try? NSRegularExpression(pattern: "<(?:\\w+:)?t(?:\\s[^>]*)?>([^<]*)</(?:\\w+:)?t>") {
             for m in re.matches(in: xml, range: NSRange(location: 0, length: ns.length)) where m.numberOfRanges > 1 {
                 out.append(unescape(ns.substring(with: m.range(at: 1))))
             }
