@@ -2031,6 +2031,31 @@ struct MarkdownText: View {
     }
 }
 
+/// 等回复时的三点跳动动画（玻璃气泡里）
+struct TypingDots: View {
+    @State private var phase = 0
+    private let timer = Timer.publish(every: 0.35, on: .main, in: .common).autoconnect()
+    var body: some View {
+        HStack(spacing: 5) {
+            ForEach(0..<3, id: \.self) { i in
+                Circle()
+                    .fill(LinearGradient(colors: [Color(red: 0.25, green: 0.5, blue: 1.0),
+                                                  Color(red: 0.1, green: 0.7, blue: 0.75)],
+                                         startPoint: .top, endPoint: .bottom))
+                    .frame(width: 8, height: 8)
+                    .offset(y: phase == i ? -4 : 0)
+                    .opacity(phase == i ? 1 : 0.45)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
+        .glassSurface(cornerRadius: 20)
+        .onReceive(timer) { _ in
+            withAnimation(.easeInOut(duration: 0.3)) { phase = (phase + 1) % 3 }
+        }
+    }
+}
+
 struct MessageRow: View, Equatable {
     static func == (a: MessageRow, b: MessageRow) -> Bool {
         a.message == b.message && a.isStreaming == b.isStreaming
@@ -2111,7 +2136,7 @@ struct MessageRow: View, Equatable {
                         }
                     }
                 } else if isStreaming && (message.reasoning ?? "").isEmpty {
-                    ProgressView().padding(10)
+                    TypingDots()
                 }
                 if let cont = onContinue, !isStreaming {
                     Button { cont() } label: {
