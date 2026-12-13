@@ -2267,7 +2267,7 @@ struct ProviderEditView: View {
 }
 
 
-// MARK: - 使用说明
+// MARK: - 说明
 
 struct HelpView: View {
     var body: some View {
@@ -2330,7 +2330,7 @@ struct HelpView: View {
         }
         .scrollContentBackground(.hidden)
         .background { AppBackdrop() }
-        .navigationTitle("使用说明")
+        .navigationTitle("说明")
         .navigationBarTitleDisplayMode(.inline)
     }
 }
@@ -2503,7 +2503,7 @@ struct SettingsView: View {
                     NavigationLink {
                         HelpView()
                     } label: {
-                        Label("使用说明", systemImage: "book")
+                        Label("说明", systemImage: "book")
                     }
                     HStack {
                         Text("版本")
