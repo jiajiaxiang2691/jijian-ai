@@ -1,0 +1,2921 @@
+package com.jiajiaxiang.skchat
+
+// 极简AI 安卓版：与 iOS 版功能对齐，版本号同步。
+// sk 保存在 SharedPreferences（本机私有目录），对话保存在 filesDir/conversations.json。
+
+import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.media.MediaMetadataRetriever
+import android.net.Uri
+import android.os.Bundle
+import android.provider.OpenableColumns
+import android.util.Base64
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.lightColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.core.content.FileProvider
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.InputStreamReader
+import java.net.HttpURLConnection
+import java.net.SocketTimeoutException
+import java.net.URL
+import java.net.UnknownHostException
+import java.util.UUID
+import javax.net.ssl.SSLException
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+
+// MARK: - 数据模型
+
+data class Attachment(
+val id: String = UUID.randomUUID().toString(),
+val name: String,
+val kind: String, // "file" 或 "video"
+val text: String? = null,
+val frames: List<String>? = null, // base64 jpeg
+val note: String? = null,
+val videoFile: String? = null // 自己发的视频原文件（filesDir/videos 下文件名）
+)
+
+data class ChatMessage(
+val id: String = UUID.randomUUID().toString(),
+val role: String,
+var content: String,
+var reasoning: String? = null,
+val images: List<String>? = null, // base64 jpeg
+val attachments: List<Attachment>? = null,
+var videoFile: String? = null,
+val date: Long = System.currentTimeMillis()
+) {
+fun fullText(): String {
+val parts = mutableListOf<String>()
+for (a in attachments?: emptyList()) {
+if (a.text!= null) parts.add("\n${a.text}\n")
+if (a.kind == "video") parts.add("${a.note?: ""}。后面的图片是按时间顺序从这个视频里截的画面。")
+}
+if (content.isNotEmpty()) parts.add(content)
+return parts.joinToString("\n\n")
+}
+
+fun allImages(): List<String> =
+(images?: emptyList()) + (attachments?: emptyList()).flatMap { it.frames?: emptyList()}
+
+fun apiPayload(): JSONObject {
+val imgs = allImages()
+if (role == "user" && imgs.isNotEmpty()) {
+val parts = JSONArray()
+val text = fullText()
+if (text.isNotEmpty()) parts.put(JSONObject().put("type", "text").put("text", text))
+for (d in imgs) {
+parts.put(
+JSONObject().put("type", "image_url")
+.put("image_url", JSONObject().put("url", "data:image/jpeg;base64,$d"))
+)
+}
+return JSONObject().put("role", role).put("content", parts)
+}
+return JSONObject().put("role", role).put("content", if (role == "user") fullText() else content)
+}
+}
+
+data class Conversation(
+val id: String = UUID.randomUUID().toString(),
+var title: String = "新对话",
+val messages: MutableList<ChatMessage> = mutableListOf(),
+var updated: Long = System.currentTimeMillis()
+)
+
+data class Provider(
+val id: String = UUID.randomUUID().toString(),
+var name: String,
+var baseURL: String,
+var model: String = "",
+var models: List<String> = emptyList(),
+var videoModel: String? = null
+)
+
+val PRESETS = listOf(
+"OpenAI" to "https://api.openai.com/v1",
+"DeepSeek" to "https://api.deepseek.com/v1",
+"硅基流动" to "https://api.siliconflow.cn/v1",
+"OpenRouter" to "https://openrouter.ai/api/v1",
+"Groq" to "https://api.groq.com/openai/v1",
+"Gemini" to "https://generativelanguage.googleapis.com/v1beta/openai"
+)
+
+fun String.trimmed(): String = trim()
+
+// MARK: - 存储（设置 + 对话）
+
+class Store(private val ctx: Context) {
+private val prefs = ctx.getSharedPreferences("skchat", Context.MODE_PRIVATE)
+private val convFile = File(ctx.filesDir, "conversations.json")
+
+var conversations by mutableStateOf<List<Conversation>>(emptyList())
+var providers by mutableStateOf<List<Provider>>(emptyList())
+var activeID by mutableStateOf<String?>(null)
+var videoProviderID by mutableStateOf<String?>(null)
+var systemPrompt by mutableStateOf("")
+var reasoningEffort by mutableStateOf("auto")
+
+init {
+systemPrompt = prefs.getString("systemPrompt", "")?: ""
+reasoningEffort = prefs.getString("reasoningEffort", "auto")?: "auto"
+videoProviderID = prefs.getString("videoProvider", null)
+activeID = prefs.getString("activeProvider", null)
+val savedProviders = prefs.getString("providers", null)
+val list = if (savedProviders!= null) parseProviders(savedProviders) else emptyList()
+if (list.isNotEmpty()) {
+providers = list
+if (providers.none { it.id == activeID}) activeID = providers.first().id
+} else {
+val p = Provider(name = "默认", baseURL = "https://api.openai.com/v1")
+providers = listOf(p)
+activeID = p.id
+persistProviders()
+}
+conversations = loadConversations()
+}
+
+val active: Provider
+get() = providers.firstOrNull { it.id == activeID}?: providers.first()
+
+val videoProvider: Provider
+get() = providers.firstOrNull { it.id == videoProviderID}?: active
+
+fun keyFor(p: Provider): String = prefs.getString("key-${p.id}", "")?: ""
+fun setKey(v: String, p: Provider) {
+prefs.edit().putString("key-${p.id}", v).apply()
+}
+
+val trimmedKey: String get() = keyFor(active).trimmed()
+val isReady: Boolean get() = trimmedKey.isNotEmpty() && active.model.trimmed().isNotEmpty()
+
+fun setActive(id: String) {
+activeID = id
+prefs.edit().putString("activeProvider", id).apply()
+}
+
+fun setVideoProvider(id: String?) {
+videoProviderID = id
+prefs.edit().putString("videoProvider", id).apply()
+}
+
+fun setSystemPrompt(v: String) {
+systemPrompt = v
+prefs.edit().putString("systemPrompt", v).apply()
+}
+
+fun setReasoningEffort(v: String) {
+reasoningEffort = v
+prefs.edit().putString("reasoningEffort", v).apply()
+}
+
+private fun persistProviders() {
+val arr = JSONArray()
+for (p in providers) {
+arr.put(
+JSONObject().put("id", p.id).put("name", p.name).put("baseURL", p.baseURL)
+.put("model", p.model).put("models", JSONArray(p.models))
+.put("videoModel", p.videoModel?: JSONObject.NULL)
+)
+}
+prefs.edit().putString("providers", arr.toString()).apply()
+}
+
+private fun parseProviders(s: String): List<Provider> = try {
+val arr = JSONArray(s)
+(0 until arr.length()).map { i ->
+val o = arr.getJSONObject(i)
+val modelsArr = o.optJSONArray("models")
+Provider(
+id = o.optString("id", UUID.randomUUID().toString()),
+name = o.optString("name", "默认"),
+baseURL = o.optString("baseURL", "https://api.openai.com/v1"),
+model = o.optString("model", ""),
+models = if (modelsArr == null) emptyList()
+else (0 until modelsArr.length()).map { modelsArr.optString(it)},
+videoModel = if (o.isNull("videoModel")) null else o.optString("videoModel").ifEmpty { null}
+)
+}
+} catch (e: Exception) {
+emptyList()
+}
+
+fun addProvider(name: String, baseURL: String, key: String): Provider {
+val p = Provider(
+name = name.ifEmpty { "服务商 ${providers.size + 1}"},
+baseURL = baseURL.ifEmpty { "https://api.openai.com/v1"}
+)
+providers = providers + p
+setKey(key, p)
+persistProviders()
+setActive(p.id)
+return p
+}
+
+fun updateProvider(p: Provider, name: String, baseURL: String, key: String) {
+providers = providers.map {
+if (it.id == p.id) it.copy(
+name = name.ifEmpty { it.name},
+baseURL = baseURL.ifEmpty { it.baseURL}
+) else it
+}
+providers.firstOrNull { it.id == p.id}?.let { setKey(key, it)}
+persistProviders()
+}
+
+fun deleteProvider(p: Provider) {
+if (providers.size <= 1) return
+setKey("", p)
+providers = providers.filter { it.id!= p.id}
+if (activeID == p.id) setActive(providers.first().id)
+if (videoProviderID == p.id) setVideoProvider(null)
+persistProviders()
+}
+
+fun updateActive(transform: (Provider) -> Provider) {
+providers = providers.map { if (it.id == active.id) transform(it) else it}
+persistProviders()
+}
+
+fun setVideoModel(v: String, p: Provider) {
+providers = providers.map { if (it.id == p.id) it.copy(videoModel = v) else it}
+persistProviders()
+}
+
+// 对话
+fun newConversation(): Conversation {
+conversations.firstOrNull()?.let { if (it.messages.isEmpty()) return it}
+val c = Conversation()
+conversations = listOf(c) + conversations
+saveConversations()
+return c
+}
+
+fun conversation(id: String): Conversation? = conversations.firstOrNull { it.id == id}
+
+fun touchConversations() {
+conversations = conversations.toList()
+saveConversations()
+}
+
+fun renameConversation(id: String, title: String) {
+val t = title.trimmed()
+if (t.isEmpty()) return
+conversation(id)?.title = t
+touchConversations()
+}
+
+fun deleteConversation(id: String) {
+conversations = conversations.filter { it.id!= id}
+saveConversations()
+}
+
+fun deleteAllConversations() {
+conversations = emptyList()
+saveConversations()
+}
+
+private fun loadConversations(): List<Conversation> = try {
+if (!convFile.exists()) emptyList()
+else {
+val arr = JSONArray(convFile.readText())
+(0 until arr.length()).map { i ->
+val o = arr.getJSONObject(i)
+val msgs = o.optJSONArray("messages")?: JSONArray()
+Conversation(
+id = o.optString("id", UUID.randomUUID().toString()),
+title = o.optString("title", "新对话"),
+messages = (0 until msgs.length()).map { j -> parseMessage(msgs.getJSONObject(j))}
+.toMutableList(),
+updated = o.optLong("updated", System.currentTimeMillis())
+)
+}
+}
+} catch (e: Exception) {
+emptyList()
+}
+
+private fun parseMessage(o: JSONObject): ChatMessage {
+val atts = o.optJSONArray("attachments")
+val imgs = o.optJSONArray("images")
+return ChatMessage(
+id = o.optString("id", UUID.randomUUID().toString()),
+role = o.optString("role", "user"),
+content = o.optString("content", ""),
+reasoning = if (o.isNull("reasoning")) null else o.optString("reasoning").ifEmpty { null},
+images = if (imgs == null) null else (0 until imgs.length()).map { imgs.optString(it)},
+attachments = if (atts == null) null else (0 until atts.length()).map { k ->
+val a = atts.getJSONObject(k)
+val frames = a.optJSONArray("frames")
+Attachment(
+id = a.optString("id", UUID.randomUUID().toString()),
+name = a.optString("name", ""),
+kind = a.optString("kind", "file"),
+text = if (a.isNull("text")) null else a.optString("text").ifEmpty { null},
+frames = if (frames == null) null else (0 until frames.length()).map { frames.optString(it)},
+note = if (a.isNull("note")) null else a.optString("note").ifEmpty { null},
+videoFile = if (a.isNull("videoFile")) null else a.optString("videoFile").ifEmpty { null}
+)
+},
+videoFile = if (o.isNull("videoFile")) null else o.optString("videoFile").ifEmpty { null},
+date = o.optLong("date", System.currentTimeMillis())
+)
+}
+
+fun saveConversations() {
+val snapshot = conversations
+Thread {
+try {
+val arr = JSONArray()
+for (c in snapshot) {
+val msgs = JSONArray()
+for (m in c.messages) {
+val mo = JSONObject()
+.put("id", m.id).put("role", m.role).put("content", m.content)
+.put("reasoning", m.reasoning?: JSONObject.NULL)
+.put("videoFile", m.videoFile?: JSONObject.NULL)
+.put("date", m.date)
+m.images?.let { mo.put("images", JSONArray(it))}
+m.attachments?.let { list ->
+val aa = JSONArray()
+for (a in list) {
+val ao = JSONObject()
+.put("id", a.id).put("name", a.name).put("kind", a.kind)
+.put("text", a.text?: JSONObject.NULL)
+.put("note", a.note?: JSONObject.NULL)
+.put("videoFile", a.videoFile?: JSONObject.NULL)
+a.frames?.let { ao.put("frames", JSONArray(it))}
+aa.put(ao)
+}
+mo.put("attachments", aa)
+}
+msgs.put(mo)
+}
+arr.put(
+JSONObject().put("id", c.id).put("title", c.title)
+.put("updated", c.updated).put("messages", msgs)
+)
+}
+val tmp = File(ctx.filesDir, "conversations.json.tmp")
+tmp.writeText(arr.toString())
+tmp.renameTo(convFile)
+} catch (e: Exception) {
+// 保存失败不打扰用户
+}
+}.start()
+}
+}
+
+// MARK: - API
+
+class APIError(val msg: String, val status: Int? = null) : Exception(msg) {
+    val friendly: String
+        get() {
+            val m = msg
+            val low = m.lowercase()
+            if (status != null) {
+                return when (status) {
+                    401, 403 -> "sk 不对或者没权限。检查一下 sk 有没有复制全、接口地址是不是这家的。\n（$m）"
+                    402 -> "余额不足或没开通。去这家后台充点钱，或者换一套 sk。\n（$m）"
+                    404 -> "找不到这个接口或模型。多半是接口地址或模型名写错了。\n（$m）"
+                    408 -> "等太久没回音。可能是网络慢，或者这个模型排队。\n（$m）"
+                    413 -> "发的东西太大了（文件太长或图片太多）。拆小一点再发。\n（$m）"
+                    429 -> "请求太频繁或额度用完了。等一会儿再发，或者去后台看额度。\n（$m）"
+                    in 500..599 -> "这家服务器自己出问题了，不是你的错。等会儿再试，或者换一套 sk。\n（$m）"
+                    else -> "接口拒绝了（HTTP $status）：$m"
+                }
+            }
+            if (low.contains("insufficient") || low.contains("balance") || low.contains("quota")) {
+                return "余额或额度不够了。去这家后台充钱，或者换一套 sk。\n（$m）"
+            }
+            if (low.contains("invalid api key") || low.contains("incorrect api key") || low.contains("unauthorized")) {
+                return "sk 不对。检查有没有复制全、是不是这家的 key。\n（$m）"
+            }
+            if (low.contains("model") && (low.contains("not found") || low.contains("does not exist") || low.contains("invalid"))) {
+                return "模型名不对。这个 sk 下面没有这个模型，点“获取模型列表”选一个。\n（$m）"
+            }
+            if (low.contains("context") || low.contains("maximum length") || low.contains("too long")) {
+                return "对话太长，超过这个模型的上下文了。开个新对话，或者删掉前面几条。\n（$m）"
+            }
+            return m
+        }
+}
+
+fun friendlyError(e: Throwable): String = when (e) {
+    is APIError -> e.friendly
+    is SocketTimeoutException -> "等太久没回音。可能是网络慢，或者这个模型排队。\n（${e.message}）"
+    is UnknownHostException ->
+        "连不上服务器。常见原因：代理软件把这个地址掐了，或者没网。关掉代理、或者把这个域名设成直连，再试一次。\n（${e.message}）"
+    is SSLException -> "安全连接失败，接口地址可能不对，或者代理在中间拦。\n（${e.message}）"
+    is java.io.IOException ->
+        "连不上服务器，连接半路断了。常见原因：代理软件把这个地址掐了。关掉代理、或者把这个域名设成直连，再试一次。也可能是临时地址已经断了。\n（${e.message}）"
+    else -> e.message ?: "出错了"
+}
+
+sealed class StreamEvent {
+    data class Content(val s: String) : StreamEvent()
+    data class Reasoning(val s: String) : StreamEvent()
+    data class Usage(val prompt: Int, val completion: Int) : StreamEvent()
+    data class Finish(val reason: String) : StreamEvent()
+}
+
+class APIClient(val baseURL: String, val apiKey: String) {
+
+    companion object {
+        fun normalize(raw: String): String {
+            var s = raw.trimmed()
+            while (s.endsWith("/")) s = s.dropLast(1)
+            for (suffix in listOf("/chat/completions", "/models")) {
+                if (s.endsWith(suffix)) s = s.dropLast(suffix.length)
+            }
+            while (s.endsWith("/")) s = s.dropLast(1)
+            if (!s.lowercase().startsWith("http")) s = "https://$s"
+            try {
+                val u = URL(s)
+                if (u.path.isEmpty() || u.path == "/") s += "/v1"
+            } catch (e: Exception) {
+                // 地址格式不对时交给请求时报错
+            }
+            return s
+        }
+
+        fun errorText(data: ByteArray): String {
+            val text = String(data, Charsets.UTF_8)
+            try {
+                val obj = JSONObject(text)
+                obj.optJSONObject("error")?.optString("message")?.takeIf { it.isNotEmpty() }?.let { return it }
+                obj.optString("message").takeIf { it.isNotEmpty() }?.let { return it }
+                obj.optString("error").takeIf { it.isNotEmpty() }?.let { return it }
+                obj.optString("msg").takeIf { it.isNotEmpty() }?.let { return it }
+            } catch (e: Exception) {
+                // 不是 JSON 就返回原文
+            }
+            val s = text.take(600)
+            return s.ifEmpty { "没有返回内容" }
+        }
+    }
+
+    private fun open(path: String, method: String): HttpURLConnection {
+        val url = try {
+            URL(normalize(baseURL) + path)
+        } catch (e: Exception) {
+            throw APIError("接口地址格式不对")
+        }
+        val conn = url.openConnection() as HttpURLConnection
+        conn.requestMethod = method
+        conn.setRequestProperty("Authorization", "Bearer ${apiKey.trimmed()}")
+        conn.setRequestProperty("Content-Type", "application/json")
+        conn.connectTimeout = 30_000
+        conn.readTimeout = 180_000
+        if (method == "POST") conn.doOutput = true
+        return conn
+    }
+
+    private fun readAll(conn: HttpURLConnection): ByteArray {
+        val stream = if (conn.responseCode in 200..299) conn.inputStream else conn.errorStream
+        return stream?.readBytes() ?: ByteArray(0)
+    }
+
+    suspend fun listModels(): List<String> = withContext(Dispatchers.IO) {
+        val conn = open("/models", "GET")
+        try {
+            val data = readAll(conn)
+            if (conn.responseCode !in 200..299) throw APIError(errorText(data), conn.responseCode)
+            val arr = JSONObject(String(data, Charsets.UTF_8)).optJSONArray("data")
+                ?: throw APIError("模型列表格式看不懂：" + errorText(data))
+            (0 until arr.length()).mapNotNull {
+                arr.optJSONObject(it)?.optString("id")?.takeIf { id -> id.isNotEmpty() }
+            }.sorted()
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    /** 流式聊天；onEvent 在 IO 线程回调，调用方自己切回主线程刷界面 */
+    suspend fun stream(
+        model: String,
+        messages: JSONArray,
+        reasoningEffort: String = "auto",
+        onEvent: (StreamEvent) -> Unit
+    ) = withContext(Dispatchers.IO) {
+        val body = JSONObject()
+            .put("model", model)
+            .put("messages", messages)
+            .put("stream", true)
+            .put("stream_options", JSONObject().put("include_usage", true))
+        when (reasoningEffort) {
+            "none" -> {
+                body.put("reasoning_effort", "none")
+                body.put("enable_thinking", false)
+                body.put("thinking", JSONObject().put("type", "disabled"))
+            }
+            "low", "medium", "high" -> {
+                body.put("reasoning_effort", reasoningEffort)
+                body.put("enable_thinking", true)
+            }
+            "max" -> {
+                body.put("reasoning_effort", "high")
+                body.put("enable_thinking", true)
+                body.put("thinking", JSONObject().put("type", "enabled").put("budget_tokens", 32768))
+            }
+        }
+        val conn = open("/chat/completions", "POST")
+        conn.setRequestProperty("Accept", "text/event-stream")
+        try {
+            conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+            if (conn.responseCode !in 200..299) {
+                val data = readAll(conn)
+                throw APIError(errorText(data), conn.responseCode)
+            }
+            var gotAny = false
+            val raw = StringBuilder()
+            BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { reader ->
+                while (true) {
+                    val line = reader.readLine() ?: break
+                    val t = line.trim()
+                    if (!t.startsWith("data:")) {
+                        if (t.isNotEmpty() && raw.length < 200_000) raw.append(t).append('\n')
+                        continue
+                    }
+                    val payload = t.drop(5).trim()
+                    if (payload == "[DONE]") break
+                    val obj = try {
+                        JSONObject(payload)
+                    } catch (e: Exception) {
+                        continue
+                    }
+                    if (obj.has("error") && !obj.isNull("error")) {
+                        throw APIError(errorText(payload.toByteArray(Charsets.UTF_8)))
+                    }
+                    obj.optJSONObject("usage")?.let { u ->
+                        val pt = u.optInt("prompt_tokens", 0)
+                        val ct = u.optInt("completion_tokens", 0)
+                        if (pt > 0 || ct > 0) onEvent(StreamEvent.Usage(pt, ct))
+                    }
+                    val first = obj.optJSONArray("choices")?.optJSONObject(0) ?: continue
+                    first.optString("finish_reason").takeIf { it.isNotEmpty() }?.let {
+                        onEvent(StreamEvent.Finish(it))
+                    }
+                    val delta = first.optJSONObject("delta") ?: first.optJSONObject("message") ?: JSONObject()
+                    val rc = delta.optString("reasoning_content").ifEmpty { delta.optString("reasoning") }
+                    if (rc.isNotEmpty()) {
+                        gotAny = true
+                        onEvent(StreamEvent.Reasoning(rc))
+                    }
+                    val c = delta.optString("content")
+                    if (c.isNotEmpty()) {
+                        gotAny = true
+                        onEvent(StreamEvent.Content(c))
+                    }
+                }
+            }
+            // 有些中转不支持流式，直接返回整段 JSON
+            if (!gotAny) {
+                val rawText = raw.toString()
+                val obj = try {
+                    JSONObject(rawText)
+                } catch (e: Exception) {
+                    null
+                }
+                val msg = obj?.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("message")
+                if (obj != null && msg != null) {
+                    msg.optString("reasoning_content").takeIf { it.isNotEmpty() }
+                        ?.let { onEvent(StreamEvent.Reasoning(it)) }
+                    msg.optString("content").takeIf { it.isNotEmpty() }
+                        ?.let { onEvent(StreamEvent.Content(it)) }
+                    obj.optJSONObject("usage")?.let { u ->
+                        onEvent(StreamEvent.Usage(u.optInt("prompt_tokens", 0), u.optInt("completion_tokens", 0)))
+                    }
+                    obj.optJSONArray("choices")?.optJSONObject(0)?.optString("finish_reason")
+                        ?.takeIf { it.isNotEmpty() }?.let { onEvent(StreamEvent.Finish(it)) }
+                } else if (rawText.isNotEmpty()) {
+                    throw APIError(errorText(rawText.toByteArray(Charsets.UTF_8)))
+                } else {
+                    throw APIError("接口没有返回任何内容，检查一下模型名对不对")
+                }
+            }
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    // 生视频
+    private suspend fun jsonRequest(path: String, method: String, body: JSONObject? = null): JSONObject =
+        withContext(Dispatchers.IO) {
+            val conn = open(path, method)
+            try {
+                if (body != null) {
+                    conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+                }
+                val data = readAll(conn)
+                if (conn.responseCode !in 200..299) throw APIError(errorText(data), conn.responseCode)
+                val obj = try {
+                    JSONObject(String(data, Charsets.UTF_8))
+                } catch (e: Exception) {
+                    throw APIError("返回格式看不懂：" + errorText(data))
+                }
+                if (obj.has("error") && !obj.isNull("error")) throw APIError(errorText(data))
+                obj
+            } finally {
+                conn.disconnect()
+            }
+        }
+
+    private fun parseJob(obj: JSONObject): VideoJob {
+        val inner = obj.optJSONObject("data") ?: obj
+        var url: String? = null
+        for (key in listOf("video_url", "url", "download_url", "output_url", "result_url")) {
+            val v = inner.optString(key)
+            if (v.startsWith("http")) {
+                url = v
+                break
+            }
+        }
+        if (url == null) {
+            inner.optJSONArray("data")?.optJSONObject(0)?.optString("url")
+                ?.takeIf { it.startsWith("http") }?.let { url = it }
+        }
+        if (url == null) {
+            inner.optJSONObject("output")?.optString("url")
+                ?.takeIf { it.startsWith("http") }?.let { url = it }
+        }
+        if (url == null) {
+            inner.optJSONArray("output")?.optString(0)
+                ?.takeIf { it.startsWith("http") }?.let { url = it }
+        }
+        val id = inner.optString("id").ifEmpty { inner.optString("task_id") }.ifEmpty { obj.optString("id") }
+        val status = inner.optString("status").ifEmpty { obj.optString("status") }.lowercase()
+        val progress = when {
+            inner.has("progress") -> inner.optInt("progress")
+            obj.has("progress") -> obj.optInt("progress")
+            else -> null
+        }
+        return VideoJob(id = id, status = status, progress = progress, url = url)
+    }
+
+    suspend fun createVideo(
+        model: String, prompt: String, size: String, seconds: Int, imageBase64: String?
+    ): VideoJob {
+        val body = JSONObject().put("model", model).put("prompt", prompt)
+        if (size.isNotEmpty()) body.put("size", size)
+        if (seconds > 0) {
+            body.put("seconds", seconds)
+            body.put("duration", seconds)
+        }
+        if (imageBase64 != null) {
+            body.put("image", "data:image/jpeg;base64,$imageBase64")
+            body.put("image_url", "data:image/jpeg;base64,$imageBase64")
+        }
+        return try {
+            parseJob(jsonRequest("/videos", "POST", body))
+        } catch (e: APIError) {
+            if (e.status == 404 || e.status == 405) {
+                try {
+                    parseJob(jsonRequest("/video/generations", "POST", body))
+                } catch (e2: APIError) {
+                    if (e2.status == 404 || e2.status == 405) throw APIError("没有可用的视频模型")
+                    throw e2
+                }
+            } else throw e
+        }
+    }
+
+    suspend fun videoStatus(id: String): VideoJob {
+        return try {
+            parseJob(jsonRequest("/videos/$id", "GET"))
+        } catch (e: APIError) {
+            if (e.status == 404 || e.status == 405) parseJob(jsonRequest("/video/generations/$id", "GET"))
+            else throw e
+        }
+    }
+
+    suspend fun downloadVideo(job: VideoJob): ByteArray = withContext(Dispatchers.IO) {
+        job.url?.takeIf { it.startsWith("http") }?.let { u ->
+            try {
+                val conn = URL(u).openConnection() as HttpURLConnection
+                conn.connectTimeout = 30_000
+                conn.readTimeout = 180_000
+                try {
+                    if (conn.responseCode in 200..299) {
+                        val data = conn.inputStream.readBytes()
+                        if (data.size > 10_000) return@withContext data
+                    }
+                } finally {
+                    conn.disconnect()
+                }
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+            }
+        }
+        for (path in listOf("/videos/${job.id}/content", "/videos/${job.id}/download")) {
+            try {
+                val conn = open(path, "GET")
+                try {
+                    if (conn.responseCode in 200..299) {
+                        val data = conn.inputStream.readBytes()
+                        if (data.size > 10_000) return@withContext data
+                    }
+                } finally {
+                    conn.disconnect()
+                }
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+            }
+        }
+        throw APIError("视频生成好了，但下载不下来（接口没给下载地址）")
+    }
+}
+
+data class VideoJob(val id: String, val status: String, val progress: Int? = null, val url: String? = null)
+
+object VideoModelPicker {
+    private val keywords = listOf(
+        "sora", "veo", "kling", "runway", "pika", "luma", "hailuo",
+        "minimax-video", "wan2", "wanx", "cogvideo", "hunyuanvideo",
+        "seedance", "vidu", "video"
+    )
+
+    fun pick(models: List<String>): String? {
+        for (kw in keywords) {
+            models.firstOrNull { it.lowercase().contains(kw) }?.let { return it }
+        }
+        return null
+    }
+}
+
+object VideoFiles {
+    fun dir(ctx: Context): File {
+        val d = File(ctx.filesDir, "videos")
+        if (!d.exists()) d.mkdirs()
+        return d
+    }
+
+    fun save(ctx: Context, data: ByteArray, ext: String = "mp4"): String {
+        val name = UUID.randomUUID().toString() + "." + ext
+        File(dir(ctx), name).writeBytes(data)
+        return name
+    }
+
+    fun file(ctx: Context, name: String): File = File(dir(ctx), name)
+}
+
+fun estimateTokens(s: String): Int {
+    if (s.isEmpty()) return 0
+    var cjk = 0
+    var other = 0
+    for (ch in s) {
+        if (ch.code >= 0x2E80) cjk++ else other++
+    }
+    return cjk + other / 4
+}
+
+// MARK: - UI 基础（光晕背景 / 毛玻璃 / 三点跳动）
+
+val UserGradient = Brush.linearGradient(
+    colors = listOf(Color(0xFF4080FF), Color(0xFF1AB3BF)),
+    start = Offset(0f, 0f), end = Offset(600f, 600f)
+)
+
+@Composable
+fun AppBackdrop(content: @Composable () -> Unit) {
+    Box(
+        Modifier
+            .fillMaxSize()
+            .background(Color(0xFFEDF2FD))
+    ) {
+        Box(
+            Modifier
+                .size(420.dp)
+                .offset(x = (-150).dp, y = (-220).dp)
+                .background(
+                    Brush.radialGradient(listOf(Color(0xFF4080FF).copy(alpha = 0.35f), Color.Transparent)),
+                    CircleShape
+                )
+        )
+        Box(
+            Modifier
+                .size(380.dp)
+                .align(Alignment.BottomEnd)
+                .offset(x = 140.dp, y = 160.dp)
+                .background(
+                    Brush.radialGradient(listOf(Color(0xFF1AB3BF).copy(alpha = 0.32f), Color.Transparent)),
+                    CircleShape
+                )
+        )
+        Box(
+            Modifier
+                .size(300.dp)
+                .align(Alignment.TopEnd)
+                .offset(x = 110.dp, y = 60.dp)
+                .background(
+                    Brush.radialGradient(listOf(Color(0xFF9B5DE5).copy(alpha = 0.22f), Color.Transparent)),
+                    CircleShape
+                )
+        )
+        content()
+    }
+}
+
+fun Modifier.glass(corner: Int = 20): Modifier = this
+    .background(Color.White.copy(alpha = 0.55f), RoundedCornerShape(corner.dp))
+    .border(0.5.dp, Color.White.copy(alpha = 0.7f), RoundedCornerShape(corner.dp))
+
+@Composable
+fun TypingDots() {
+    var phase by remember { mutableStateOf(0) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(350)
+            phase = (phase + 1) % 3
+        }
+    }
+    Row(
+        Modifier
+            .glass(20)
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        for (i in 0 until 3) {
+            val target = if (phase == i) -4f else 0f
+            val dy by animateFloatAsState(target, label = "dot")
+            Box(
+                Modifier
+                    .offset(y = dy.dp)
+                    .size(8.dp)
+                    .alpha(if (phase == i) 1f else 0.45f)
+                    .background(UserGradient, CircleShape)
+            )
+        }
+    }
+}
+
+// MARK: - Markdown 基本排版
+
+fun inlineMarkdown(s: String): AnnotatedString = buildAnnotatedString {
+    // 粗体 **x** / __x__、斜体 *x*、代码 `x`、链接 [文字](url)
+    val pattern = Regex("""(\*\*|__)(.+?)\1|`([^`]+)`|\*([^*\n]+)\*|\[([^\]]+)\]\(([^)]+)\)""")
+    var last = 0
+    for (m in pattern.findAll(s)) {
+        if (m.range.first > last) append(s.substring(last, m.range.first))
+        when {
+            m.groupValues[2].isNotEmpty() ->
+                withStyle(SpanStyle(fontWeight = FontWeight.Bold)) { append(m.groupValues[2]) }
+            m.groupValues[3].isNotEmpty() ->
+                withStyle(
+                    SpanStyle(
+                        fontFamily = FontFamily.Monospace,
+                        background = Color.Black.copy(alpha = 0.07f)
+                    )
+                ) { append(m.groupValues[3]) }
+            m.groupValues[4].isNotEmpty() ->
+                withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { append(m.groupValues[4]) }
+            m.groupValues[5].isNotEmpty() ->
+                withStyle(
+                    SpanStyle(color = Color(0xFF2563EB), textDecoration = TextDecoration.Underline)
+                ) { append(m.groupValues[5]) }
+            else -> append(m.value)
+        }
+        last = m.range.last + 1
+    }
+    if (last < s.length) append(s.substring(last))
+}
+
+sealed class MdBlock {
+    data class Heading(val level: Int, val text: String) : MdBlock()
+    data class Paragraph(val text: String) : MdBlock()
+    data class Bullet(val text: String) : MdBlock()
+    data class Numbered(val num: String, val text: String) : MdBlock()
+    data class Quote(val text: String) : MdBlock()
+    data class Code(val text: String) : MdBlock()
+    data class Table(val rows: List<List<String>>) : MdBlock()
+    object Divider : MdBlock()
+}
+
+fun parseMarkdown(text: String): List<MdBlock> {
+    val out = mutableListOf<MdBlock>()
+    val para = mutableListOf<String>()
+    var code: MutableList<String>? = null
+    val table = mutableListOf<List<String>>()
+    fun flushPara() {
+        if (para.isNotEmpty()) {
+            out.add(MdBlock.Paragraph(para.joinToString("\n")))
+            para.clear()
+        }
+    }
+    fun flushTable() {
+        if (table.isNotEmpty()) {
+            out.add(MdBlock.Table(table.toList()))
+            table.clear()
+        }
+    }
+    val numberedRe = Regex("""^(\d+[.、)])\s+(.*)$""")
+    for (raw in text.split("\n")) {
+        val line = raw.trim()
+        if (line.startsWith("```")) {
+            if (code != null) {
+                out.add(MdBlock.Code(code!!.joinToString("\n")))
+                code = null
+            } else {
+                flushPara(); flushTable(); code = mutableListOf()
+            }
+            continue
+        }
+        if (code != null) {
+            code!!.add(raw)
+            continue
+        }
+        if (line.isEmpty()) {
+            flushPara(); flushTable(); continue
+        }
+        if (line.startsWith("|") && line.endsWith("|") && line.length > 2) {
+            val cells = line.drop(1).dropLast(1).split("|").map { it.trim() }
+            val isSep = cells.all { c -> c.isNotEmpty() && c.all { it == '-' || it == ':' || it == ' ' } }
+            if (!isSep) {
+                flushPara()
+                table.add(cells)
+            }
+            continue
+        }
+        flushTable()
+        if (line == "---" || line == "***" || line == "___") {
+            flushPara(); out.add(MdBlock.Divider); continue
+        }
+        if (line.startsWith("#")) {
+            val level = line.takeWhile { it == '#' }.length
+            val rest = line.drop(level).trim()
+            if (level <= 6 && rest.isNotEmpty()) {
+                flushPara(); out.add(MdBlock.Heading(level, rest)); continue
+            }
+        }
+        if (line.startsWith("- ") || line.startsWith("* ") || line.startsWith("+ ")) {
+            flushPara(); out.add(MdBlock.Bullet(line.drop(2))); continue
+        }
+        if (line.startsWith("> ")) {
+            flushPara(); out.add(MdBlock.Quote(line.drop(2))); continue
+        }
+        val nm = numberedRe.find(line)
+        if (nm != null) {
+            flushPara()
+            out.add(MdBlock.Numbered(nm.groupValues[1], nm.groupValues[2]))
+            continue
+        }
+        para.add(line)
+    }
+    code?.let { out.add(MdBlock.Code(it.joinToString("\n"))) }
+    flushPara(); flushTable()
+    return out
+}
+
+@Composable
+fun MarkdownText(text: String, color: Color = Color(0xFF1A1A1A)) {
+    val blocks = remember(text) { parseMarkdown(text) }
+    SelectionContainer {
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            for (block in blocks) {
+                when (block) {
+                    is MdBlock.Heading -> Text(
+                        inlineMarkdown(block.text),
+                        color = color,
+                        fontSize = when {
+                            block.level <= 1 -> 20.sp
+                            block.level == 2 -> 17.sp
+                            else -> 15.sp
+                        },
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(top = 4.dp)
+                    )
+                    is MdBlock.Paragraph -> Text(inlineMarkdown(block.text), color = color, fontSize = 16.sp)
+                    is MdBlock.Bullet -> Row {
+                        Text("•  ", color = Color.Gray, fontSize = 16.sp)
+                        Text(inlineMarkdown(block.text), color = color, fontSize = 16.sp)
+                    }
+                    is MdBlock.Numbered -> Row {
+                        Text("${block.num}  ", color = Color.Gray, fontSize = 16.sp)
+                        Text(inlineMarkdown(block.text), color = color, fontSize = 16.sp)
+                    }
+                    is MdBlock.Quote -> Row {
+                        Box(
+                            Modifier
+                                .width(3.dp)
+                                .heightIn(min = 20.dp)
+                                .background(Color(0xFF2563EB), RoundedCornerShape(2.dp))
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(inlineMarkdown(block.text), color = Color.Gray, fontSize = 16.sp)
+                    }
+                    is MdBlock.Code -> Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .background(Color.Black.copy(alpha = 0.06f), RoundedCornerShape(10.dp))
+                            .horizontalScroll(rememberScrollState())
+                            .padding(10.dp)
+                    ) {
+                        Text(block.text, fontFamily = FontFamily.Monospace, fontSize = 13.sp, color = color)
+                    }
+                    is MdBlock.Table -> Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .background(Color.Black.copy(alpha = 0.04f), RoundedCornerShape(10.dp))
+                            .padding(horizontal = 10.dp)
+                    ) {
+                        block.rows.forEachIndexed { i, row ->
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 5.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                for (cell in row) {
+                                    Text(
+                                        inlineMarkdown(cell),
+                                        color = color,
+                                        fontSize = 13.sp,
+                                        fontWeight = if (i == 0) FontWeight.SemiBold else FontWeight.Normal,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                            }
+                            if (i < block.rows.size - 1) HorizontalDivider(color = Color.Black.copy(alpha = 0.08f))
+                        }
+                    }
+                    is MdBlock.Divider -> HorizontalDivider(color = Color.Black.copy(alpha = 0.12f))
+                }
+            }
+        }
+    }
+}
+
+// MARK: - 附件读取（图片 / 文件 / 视频截帧）
+
+object AttachmentLoader {
+    const val MAX_CHARS = 120_000
+
+    fun clip(s: String): String =
+        if (s.length <= MAX_CHARS) s else s.take(MAX_CHARS) + "\n……（文件太长，后面的内容已截掉）"
+
+    fun bitmapToBase64(bmp: Bitmap, maxSide: Int, quality: Int): String {
+        val longest = max(bmp.width, bmp.height)
+        val scaled = if (longest > maxSide) {
+            val scale = maxSide.toFloat() / longest
+            Bitmap.createScaledBitmap(
+                bmp,
+                max(1, (bmp.width * scale).roundToInt()),
+                max(1, (bmp.height * scale).roundToInt()),
+                true
+            )
+        } else bmp
+        val out = ByteArrayOutputStream()
+        scaled.compress(Bitmap.CompressFormat.JPEG, quality, out)
+        return Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+    }
+
+    fun imageBase64(ctx: Context, uri: Uri): String? {
+        val bmp = ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
+            ?: return null
+        return bitmapToBase64(bmp, 1536, 80)
+    }
+
+    fun displayName(ctx: Context, uri: Uri): String {
+        var name: String? = null
+        ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) name = c.getString(0)
+        }
+        return name ?: uri.lastPathSegment ?: "文件"
+    }
+
+    fun fileSize(ctx: Context, uri: Uri): Long {
+        var size = -1L
+        ctx.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { c ->
+            if (c.moveToFirst() && !c.isNull(0)) size = c.getLong(0)
+        }
+        return size
+    }
+
+    /** 读文本类文件；不支持的格式抛 APIError（中文提示） */
+    fun loadFile(ctx: Context, uri: Uri): Attachment {
+        val name = displayName(ctx, uri)
+        val ext = name.substringAfterLast('.', "").lowercase()
+        if (ext == "pdf") {
+            throw APIError("$name：安卓版暂时读不了 PDF。可以截图当图片发，或者在电脑上把文字复制成 .txt 再发")
+        }
+        if (ext in listOf("docx", "xlsx", "pptx", "doc", "xls", "ppt", "pages", "numbers", "key")) {
+            throw APIError("$name：安卓版暂时读不了 Office 文件。导出成 PDF 截图、或者复制文字成 .txt 再发")
+        }
+        if (ext in listOf("zip", "rar", "7z")) {
+            throw APIError("$name：压缩包读不了，解压后把里面的文本文件发过来")
+        }
+        val size = fileSize(ctx, uri)
+        if (size > 20_000_000) throw APIError("$name 太大了（超过 20MB）")
+        val bytes = ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            ?: throw APIError("文件读不出来：$name")
+        if (bytes.size > 20_000_000) throw APIError("$name 太大了（超过 20MB）")
+        if (bytes.take(8000).contains(0)) {
+            throw APIError("$name：这是二进制文件，读不了。能读：文本、代码、CSV、JSON、图片、视频")
+        }
+        val text = try {
+            String(bytes, Charsets.UTF_8)
+        } catch (e: Exception) {
+            try {
+                String(bytes, charset("GB18030"))
+            } catch (e2: Exception) {
+                throw APIError("$name：文字编码认不出来")
+            }
+        }
+        // UTF-8 解码失败时会出现大量替换字符，再试 GB18030
+        val finalText = if (text.count { it == '�' } > 10) {
+            try {
+                String(bytes, charset("GB18030"))
+            } catch (e: Exception) {
+                text
+            }
+        } else text
+        return Attachment(name = name, kind = "file", text = clip(finalText))
+    }
+
+    /** 视频：截最多 8 帧 + 原文件存 App 内（可点开播放） */
+    fun loadVideo(ctx: Context, uri: Uri): Attachment {
+        val name = displayName(ctx, uri)
+        val ext = name.substringAfterLast('.', "mp4").lowercase().ifEmpty { "mp4" }
+        val tmp = File(ctx.cacheDir, UUID.randomUUID().toString() + "." + ext)
+        try {
+            ctx.contentResolver.openInputStream(uri)?.use { input ->
+                tmp.outputStream().use { input.copyTo(it) }
+            } ?: throw APIError("视频读不出来：$name")
+            val retriever = MediaMetadataRetriever()
+            val frames = mutableListOf<String>()
+            var seconds = 0.0
+            try {
+                retriever.setDataSource(tmp.absolutePath)
+                val durationMs = retriever.extractMetadata(
+                    MediaMetadataRetriever.METADATA_KEY_DURATION
+                )?.toLongOrNull() ?: 0L
+                seconds = durationMs / 1000.0
+                if (seconds <= 0) throw APIError("视频读不出来：$name")
+                val n = min(8, max(1, Math.ceil(seconds).toInt()))
+                for (i in 0 until n) {
+                    val tUs = (seconds * (i + 0.5) / n * 1_000_000).toLong()
+                    val frame = retriever.getFrameAtTime(tUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    if (frame != null) frames.add(bitmapToBase64(frame, 1024, 70))
+                }
+            } finally {
+                try {
+                    retriever.release()
+                } catch (e: Exception) {
+                    // 忽略
+                }
+            }
+            if (frames.isEmpty()) throw APIError("视频画面截不出来：$name")
+            var saved: String? = null
+            if (tmp.length() < 200L * 1024 * 1024) {
+                val dstName = UUID.randomUUID().toString() + "." + ext
+                tmp.copyTo(File(VideoFiles.dir(ctx), dstName), overwrite = true)
+                saved = dstName
+            }
+            return Attachment(
+                name = name, kind = "video", frames = frames,
+                note = "时长约 ${seconds.roundToInt()} 秒，均匀截了 ${frames.size} 张画面，声音没有分析",
+                videoFile = saved
+            )
+        } finally {
+            tmp.delete()
+        }
+    }
+}
+
+fun decodeBase64Bitmap(b64: String): Bitmap? = try {
+    val bytes = Base64.decode(b64, Base64.DEFAULT)
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+} catch (e: Exception) {
+    null
+}
+
+// MARK: - 入口
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val store = Store(applicationContext)
+        setContent {
+            MaterialTheme(colorScheme = lightColorScheme()) {
+                AppRoot(store)
+            }
+        }
+    }
+}
+
+sealed class Screen {
+    object List : Screen()
+    data class Chat(val id: String) : Screen()
+    object Settings : Screen()
+}
+
+@Composable
+fun AppRoot(store: Store) {
+    var screen by remember { mutableStateOf<Screen>(Screen.List) }
+    var settingsReturn by remember { mutableStateOf<Screen>(Screen.List) }
+    AppBackdrop {
+        when (val s = screen) {
+            is Screen.List -> ConversationListScreen(
+                store = store,
+                onOpen = { screen = Screen.Chat(it) },
+                onSettings = {
+                    settingsReturn = Screen.List
+                    screen = Screen.Settings
+                }
+            )
+            is Screen.Chat -> {
+                BackHandler { screen = Screen.List }
+                ChatScreen(
+                    store = store,
+                    conversationID = s.id,
+                    onBack = { screen = Screen.List },
+                    onSettings = {
+                        settingsReturn = s
+                        screen = Screen.Settings
+                    }
+                )
+            }
+            is Screen.Settings -> {
+                BackHandler { screen = settingsReturn }
+                SettingsScreen(store = store, onDone = { screen = settingsReturn })
+            }
+        }
+    }
+    LaunchedEffect(Unit) {
+        if (!store.isReady) {
+            settingsReturn = Screen.List
+            screen = Screen.Settings
+        }
+    }
+}
+
+// MARK: - 对话列表
+
+@Composable
+fun ConversationListScreen(store: Store, onOpen: (String) -> Unit, onSettings: () -> Unit) {
+    var renaming by remember { mutableStateOf<Conversation?>(null) }
+    var renameText by remember { mutableStateOf("") }
+    var menuFor by remember { mutableStateOf<Conversation?>(null) }
+
+    Column(Modifier.fillMaxSize()) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                "⚙", fontSize = 22.sp,
+                modifier = Modifier
+                    .glass(19)
+                    .clickable { onSettings() }
+                    .padding(horizontal = 12.dp, vertical = 6.dp)
+            )
+            Text(
+                "极简AI", fontSize = 20.sp, fontWeight = FontWeight.Bold,
+                modifier = Modifier.weight(1f),
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center
+            )
+            Text(
+                "✎", fontSize = 20.sp,
+                modifier = Modifier
+                    .glass(19)
+                    .clickable { onOpen(store.newConversation().id) }
+                    .padding(horizontal = 12.dp, vertical = 6.dp)
+            )
+        }
+        if (store.conversations.isEmpty()) {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text("💬", fontSize = 40.sp)
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        if (store.isReady) "点右上角开始新对话" else "先点左上角齿轮，填上你的 sk",
+                        color = Color.Gray
+                    )
+                }
+            }
+        } else {
+            LazyColumn(
+                Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                items(store.conversations, key = { it.id }) { c ->
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .glass(16)
+                            .combinedClickable(
+                                onClick = { onOpen(c.id) },
+                                onLongClick = { menuFor = c }
+                            )
+                            .padding(14.dp)
+                    ) {
+                        Text(c.title, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        val last = c.messages.lastOrNull()?.content
+                        Text(
+                            if (!last.isNullOrEmpty()) last else "空对话",
+                            fontSize = 12.sp, color = Color.Gray,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    menuFor?.let { c ->
+        AlertDialog(
+            onDismissRequest = { menuFor = null },
+            title = { Text(c.title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            text = {
+                Column {
+                    TextButton(onClick = {
+                        renaming = c
+                        renameText = c.title
+                        menuFor = null
+                    }) { Text("修改名称") }
+                    TextButton(onClick = {
+                        store.deleteConversation(c.id)
+                        menuFor = null
+                    }) { Text("删除", color = Color.Red) }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { menuFor = null }) { Text("取消") }
+            }
+        )
+    }
+
+    renaming?.let { c ->
+        AlertDialog(
+            onDismissRequest = { renaming = null },
+            title = { Text("修改名称") },
+            text = {
+                OutlinedTextField(
+                    value = renameText,
+                    onValueChange = { renameText = it },
+                    label = { Text("对话名称") },
+                    singleLine = true
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    store.renameConversation(c.id, renameText)
+                    renaming = null
+                }) { Text("保存") }
+            },
+            dismissButton = {
+                TextButton(onClick = { renaming = null }) { Text("取消") }
+            }
+        )
+    }
+}
+
+// MARK: - 聊天
+
+@Composable
+fun ChatScreen(store: Store, conversationID: String, onBack: () -> Unit, onSettings: () -> Unit) {
+val ctx = LocalContext.current
+val scope = rememberCoroutineScope()
+val conversation = store.conversation(conversationID)
+val messages = conversation?.messages?: emptyList()
+
+var input by remember { mutableStateOf("")}
+var images by remember { mutableStateOf<List<String>>(emptyList())}
+var pendingAttachments by remember { mutableStateOf<List<Attachment>>(emptyList())}
+var loadingAttachments by remember { mutableStateOf(false)}
+var attachError by remember { mutableStateOf<String?>(null)}
+var errorText by remember { mutableStateOf<String?>(null)}
+var streamJob by remember { mutableStateOf<Job?>(null)}
+var lastUsage by remember { mutableStateOf<Pair<Int, Int>?>(null)}
+var lastFinish by remember { mutableStateOf<String?>(null)}
+var videoSize by remember { mutableStateOf("720x1280")}
+var videoSeconds by remember { mutableStateOf(10)}
+var showPlusMenu by remember { mutableStateOf(false)}
+var showProviderMenu by remember { mutableStateOf(false)}
+
+val listState = rememberLazyListState()
+val density = LocalDensity.current
+val imeVisible = WindowInsets.ime.getBottom(density) > 0
+
+fun scrollToBottom(animate: Boolean = false) {
+val count = (store.conversation(conversationID)?.messages?.size?: 0)
+if (count == 0) return
+scope.launch {
+if (animate) listState.animateScrollToItem(count - 1)
+else listState.scrollToItem(count - 1, Int.MAX_VALUE / 2)
+}
+}
+
+// 打开旧对话直接停在最新消息
+LaunchedEffect(conversationID) {
+delay(50)
+scrollToBottom()
+delay(300)
+scrollToBottom()
+}
+LaunchedEffect(messages.size) {
+if (messages.isNotEmpty()) scrollToBottom(animate = true)
+}
+LaunchedEffect(messages.lastOrNull()?.content?.length, messages.lastOrNull()?.reasoning?.length) {
+if (streamJob!= null) scrollToBottom()
+}
+LaunchedEffect(imeVisible) {
+if (imeVisible) {
+delay(300)
+scrollToBottom(animate = true)
+}
+}
+
+fun updateMessage(id: String, change: (ChatMessage) -> Unit) {
+val conv = store.conversation(conversationID)?: return
+conv.messages.firstOrNull { it.id == id}?.let { change(it)}
+store.touchConversations()
+}
+
+fun generate(continueFrom: String? = null) {
+if (streamJob!= null) return
+val conv = store.conversation(conversationID)?: return
+val history = JSONArray()
+val sys = store.systemPrompt.trimmed()
+if (sys.isNotEmpty()) {
+history.put(
+JSONObject().put("role", "system")
+.put("content", "\n$sys")
+)
+}
+val payloads = conv.messages
+.filter {!(it.role == "assistant" && it.content.isEmpty()) && it.videoFile == null}
+.map { it.apiPayload()}
+// 系统提示词提醒插在最后一条用户消息前
+val lastUserIdx = payloads.indexOfLast { it.optString("role") == "user"}
+payloads.forEachIndexed { i, p ->
+if (sys.isNotEmpty() && payloads.size > 1 && i == lastUserIdx) {
+history.put(
+JSONObject().put("role", "system")
+.put("content", "提醒：严格遵守用户设定的指令：$sys")
+)
+}
+history.put(p)
+}
+if (continueFrom!= null) {
+history.put(
+JSONObject().put("role", "user")
+.put("content", "（上一条回答被截断了，请从断掉的地方接着往下写，不要重复已经写过的内容，也不要重新开头。）")
+)
+}
+if (history.length() == 0) return
+
+val replyID: String
+if (continueFrom!= null) {
+replyID = continueFrom
+} else {
+val reply = ChatMessage(role = "assistant", content = "")
+replyID = reply.id
+conv.messages.add(reply)
+store.touchConversations()
+}
+lastFinish = null
+val client = APIClient(store.active.baseURL, store.trimmedKey)
+val model = store.active.model.trimmed()
+val effort = store.reasoningEffort
+
+streamJob = scope.launch {
+var pendingContent = ""
+var pendingReasoning = ""
+var lastFlush = 0L
+fun flush(force: Boolean = false) {
+val now = System.currentTimeMillis()
+if (!force && now - lastFlush <= 120) return
+if (pendingContent.isEmpty() && pendingReasoning.isEmpty()) return
+val c = pendingContent
+val r = pendingReasoning
+pendingContent = ""
+pendingReasoning = ""
+lastFlush = now
+updateMessage(replyID) { m ->
+if (c.isNotEmpty()) m.content += c
+if (r.isNotEmpty()) m.reasoning = (m.reasoning?: "") + r
+}
+}
+try {
+client.stream(model, history, effort) { ev ->
+// 回调在 IO 线程，攒批后切主线程刷
+when (ev) {
+is StreamEvent.Content -> pendingContent += ev.s
+is StreamEvent.Reasoning -> pendingReasoning += ev.s
+is StreamEvent.Usage -> scope.launch { lastUsage = ev.prompt to ev.completion}
+is StreamEvent.Finish -> scope.launch { lastFinish = ev.reason}
+}
+val now = System.currentTimeMillis()
+if (now - lastFlush > 120 && (pendingContent.isNotEmpty() || pendingReasoning.isNotEmpty())) {
+scope.launch { flush()}
+}
+}
+} catch (e: CancellationException) {
+// 用户点了停止
+} catch (e: Exception) {
+errorText = friendlyError(e)
+}
+flush(force = true)
+val conv2 = store.conversation(conversationID)
+if (conv2!= null) {
+val m = conv2.messages.firstOrNull { it.id == replyID}
+if (m!= null && m.content.isEmpty() && (m.reasoning?: "").isEmpty()) {
+conv2.messages.remove(m)
+}
+conv2.updated = System.currentTimeMillis()
+}
+store.touchConversations()
+streamJob = null
+}
+}
+
+fun sendVideo(prompt: String) {
+if (streamJob!= null) return
+val conv = store.conversation(conversationID)?: return
+errorText = null
+attachError = null
+val firstFrame = images.firstOrNull()
+conv.messages.add(
+ChatMessage(
+role = "user", content = "🎬 生成视频：$prompt",
+images = images.ifEmpty { null}
+)
+)
+if (conv.title == "新对话") conv.title = prompt.take(20)
+input = ""
+images = emptyList()
+pendingAttachments = emptyList()
+val reply = ChatMessage(role = "assistant", content = "已提交，正在生成视频…一般要 1～5 分钟，别关 App。")
+val replyID = reply.id
+conv.messages.add(reply)
+store.touchConversations()
+
+val vp = store.videoProvider
+val client = APIClient(vp.baseURL, store.keyFor(vp).trimmed())
+val chosen = (vp.videoModel?: "").trimmed()
+val size = videoSize
+val seconds = videoSeconds
+
+streamJob = scope.launch {
+try {
+var model = chosen
+if (model.isEmpty()) {
+updateMessage(replyID) { it.content = "正在自动识别「${vp.name}」这套 sk 里能生视频的模型…"}
+val list = try {
+client.listModels()
+} catch (e: Exception) {
+if (e is CancellationException) throw e
+emptyList()
+}
+val found = VideoModelPicker.pick(list)
+if (found!= null) {
+model = found
+store.setVideoModel(found, vp)
+updateMessage(replyID) {
+it.content = "识别到生视频模型 $found，正在生成…一般要 1～5 分钟，别关 App。"
+}
+} else {
+updateMessage(replyID) { it.content = "没有可用的视频模型"}
+store.touchConversations()
+streamJob = null
+return@launch
+}
+}
+var job = client.createVideo(model, prompt, size, seconds, firstFrame)
+val started = System.currentTimeMillis()
+while (true) {
+val st = job.status
+if (job.url!= null || st in listOf("completed", "succeeded", "success", "done", "finished")) break
+if (st in listOf("failed", "error", "cancelled", "canceled")) {
+throw APIError("视频生成失败（状态：$st）。可能是模型名不对、余额不足，或者这个模型不支持这个尺寸/时长。")
+}
+val waited = ((System.currentTimeMillis() - started) / 1000).toInt()
+if (waited > 900) {
+throw APIError("等了 15 分钟还没好，任务可能卡住了。任务号 ${job.id}，稍后再试。")
+}
+val pct = job.progress?.let { " $it%"}?: ""
+updateMessage(replyID) { it.content = "正在生成视频…$pct 已等 $waited 秒，别关 App。"}
+delay(5000)
+if (job.id.isEmpty()) throw APIError("接口没返回任务号，没法查进度")
+job = client.videoStatus(job.id)
+}
+updateMessage(replyID) { it.content = "生成好了，正在下载…"}
+val data = client.downloadVideo(job)
+val name = withContext(Dispatchers.IO) { VideoFiles.save(ctx, data)}
+updateMessage(replyID) { m ->
+m.videoFile = name
+m.content = "视频生成好了（${data.size / 1024} KB）"
+}
+} catch (e: CancellationException) {
+updateMessage(replyID) { it.content = "已停止等待。任务可能还在服务器上跑，但这边拿不到结果了。"}
+} catch (e: Exception) {
+errorText = friendlyError(e)
+updateMessage(replyID) { it.content = "视频没生成出来，看上面的错误提示。"}
+}
+store.touchConversations()
+streamJob = null
+}
+}
+
+fun videoPrompt(text: String): String? {
+val t = text.trimmed()
+if (t.isEmpty()) return null
+val patterns = listOf(
+Regex("""(生成|生|做|制作|拍|来|搞)(一个|一段|个|段|条)?[^，。,.]{0,6}视频"""),
+Regex("""视频(生成|制作)"""),
+Regex("""(?i)(generate|make|create)\s+(a\s+)?video""")
+)
+for (pat in patterns) {
+val m = pat.find(t)?: continue
+var prompt = t.substring(m.range.last + 1).trim(' ', '：', ':', '，', ',', '。')
+if (prompt.length < 4) prompt = t
+return prompt
+}
+return null
+}
+
+fun send() {
+val text = input.trimmed()
+val prompt = videoPrompt(text)
+if (prompt!= null) {
+if (store.keyFor(store.videoProvider).trimmed().isEmpty()) {
+onSettings()
+return
+}
+when {
+text.contains("横屏") -> videoSize = "1280x720"
+text.contains("方形") || text.contains("正方形") -> videoSize = "1024x1024"
+text.contains("竖屏") -> videoSize = "720x1280"
+}
+Regex("""(\d{1,2})\s*秒""").find(text)?.let { m ->
+val n = m.groupValues[1].toIntOrNull()
+if (n!= null && n in 3..30) videoSeconds = n
+}
+sendVideo(prompt)
+return
+}
+if (text.isEmpty() && images.isEmpty() && pendingAttachments.isEmpty()) return
+if (!store.isReady) {
+onSettings()
+return
+}
+val conv = store.conversation(conversationID)?: return
+errorText = null
+conv.messages.add(
+ChatMessage(
+role = "user", content = text,
+images = images.ifEmpty { null},
+attachments = pendingAttachments.ifEmpty { null}
+)
+)
+if (conv.title == "新对话") {
+conv.title = if (text.isNotEmpty()) text.take(20)
+else pendingAttachments.firstOrNull()?.name?: "图片对话"
+}
+input = ""
+images = emptyList()
+pendingAttachments = emptyList()
+attachError = null
+store.touchConversations()
+generate()
+}
+
+fun retryLast() {
+val conv = store.conversation(conversationID)?: return
+if (conv.messages.lastOrNull()?.role == "assistant") {
+conv.messages.removeAt(conv.messages.size - 1)
+store.touchConversations()
+}
+errorText = null
+generate()
+}
+
+val mediaLauncher = rememberLauncherForActivityResult(
+ActivityResultContracts.OpenMultipleDocuments()
+) { uris ->
+if (uris.isEmpty()) return@rememberLauncherForActivityResult
+loadingAttachments = true
+attachError = null
+scope.launch {
+var failed = 0
+for (uri in uris) {
+try {
+val type = ctx.contentResolver.getType(uri)?: ""
+when {
+type.startsWith("video/") -> {
+val a = withContext(Dispatchers.IO) { AttachmentLoader.loadVideo(ctx, uri)}
+pendingAttachments = pendingAttachments + a
+}
+type.startsWith("image/") -> {
+val b64 = withContext(Dispatchers.IO) { AttachmentLoader.imageBase64(ctx, uri)}
+if (b64!= null) images = images + b64 else failed++
+}
+else -> failed++
+}
+} catch (e: Exception) {
+failed++
+attachError = e.message
+}
+}
+if (failed > 0 && attachError == null) attachError = "有 $failed 个没读出来"
+loadingAttachments = false
+}
+}
+
+val fileLauncher = rememberLauncherForActivityResult(
+ActivityResultContracts.OpenMultipleDocuments()
+) { uris ->
+if (uris.isEmpty()) return@rememberLauncherForActivityResult
+loadingAttachments = true
+attachError = null
+scope.launch {
+val errors = mutableListOf<String>()
+for (uri in uris) {
+try {
+val type = ctx.contentResolver.getType(uri)?: ""
+when {
+type.startsWith("image/") -> {
+val b64 = withContext(Dispatchers.IO) { AttachmentLoader.imageBase64(ctx, uri)}
+if (b64!= null) images = images + b64
+else errors.add("图片读不出来")
+}
+type.startsWith("video/") -> {
+val a = withContext(Dispatchers.IO) { AttachmentLoader.loadVideo(ctx, uri)}
+pendingAttachments = pendingAttachments + a
+}
+else -> {
+val a = withContext(Dispatchers.IO) { AttachmentLoader.loadFile(ctx, uri)}
+pendingAttachments = pendingAttachments + a
+}
+}
+} catch (e: Exception) {
+errors.add(e.message?: "读不出来")
+}
+}
+if (errors.isNotEmpty()) attachError = errors.joinToString("\n")
+loadingAttachments = false
+}
+}
+
+val estimated = remember(messages.size, messages.lastOrNull()?.content?.length) {
+var total = estimateTokens(store.systemPrompt)
+for (m in messages) {
+total += estimateTokens(if (m.role == "user") m.fullText() else m.content) + 4 +
+m.allImages().size * 800
+}
+total
+}
+val usageText = when {
+lastUsage!= null && lastUsage!!.first > 0 ->
+"上次：输入 ${lastUsage!!.first} + 输出 ${lastUsage!!.second} token · 本对话约 ${max(estimated, lastUsage!!.first)} token"
+estimated > 0 -> "本对话约 $estimated token（估算）"
+else -> ""
+}
+
+Column(
+Modifier
+.fillMaxSize()
+.imePadding()
+) {
+// 顶栏
+Row(
+Modifier
+.fillMaxWidth()
+.padding(horizontal = 12.dp, vertical = 10.dp),
+verticalAlignment = Alignment.CenterVertically
+) {
+Text(
+"‹", fontSize = 26.sp,
+modifier = Modifier
+.glass(19)
+.clickable { onBack()}
+.padding(horizontal = 14.dp, vertical = 2.dp)
+)
+Text(
+conversation?.title?: "对话",
+fontSize = 17.sp, fontWeight = FontWeight.SemiBold,
+maxLines = 1, overflow = TextOverflow.Ellipsis,
+modifier = Modifier
+.weight(1f)
+.padding(horizontal = 10.dp),
+textAlign = androidx.compose.ui.text.style.TextAlign.Center
+)
+Text(
+"${store.active.name} ⌄", fontSize = 14.sp,
+maxLines = 1,
+modifier = Modifier
+.glass(19)
+.clickable { showProviderMenu = true}
+.padding(horizontal = 12.dp, vertical = 8.dp)
+)
+}
+
+if (messages.isEmpty()) {
+Column(
+Modifier
+.fillMaxWidth()
+.weight(1f)
+.padding(top = 80.dp),
+horizontalAlignment = Alignment.CenterHorizontally
+) {
+Text("有什么想问的？", fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
+Spacer(Modifier.height(8.dp))
+Text(
+"${store.active.name} · ${store.active.model.ifEmpty { "未设置模型"}}",
+fontSize = 13.sp, color = Color.Gray
+)
+}
+} else {
+LazyColumn(
+state = listState,
+modifier = Modifier
+.fillMaxWidth()
+.weight(1f),
+contentPadding = PaddingValues(14.dp),
+verticalArrangement = Arrangement.spacedBy(14.dp)
+) {
+items(messages, key = { it.id}) { m ->
+val isLast = m.id == messages.lastOrNull()?.id
+val canContinue = m.role == "assistant" && isLast && streamJob == null &&
+m.content.isNotEmpty() && lastFinish!= "stop" && lastFinish!= "end_turn"
+MessageRow(
+message = m,
+isStreaming = streamJob!= null && isLast,
+onContinue = if (canContinue) {
+{
+errorText = null
+generate(continueFrom = m.id)
+}
+} else null
+)
+}
+if (errorText!= null) {
+item(key = "error") {
+Column(
+Modifier
+.fillMaxWidth()
+.background(Color.Red.copy(alpha = 0.12f), RoundedCornerShape(16.dp))
+.border(0.5.dp, Color.Red.copy(alpha = 0.35f), RoundedCornerShape(16.dp))
+.padding(12.dp)
+) {
+Text("⚠ 出错了", color = Color.Red, fontWeight = FontWeight.SemiBold)
+Spacer(Modifier.height(6.dp))
+SelectionContainer {
+Text(errorText?: "", fontSize = 13.sp)
+}
+Spacer(Modifier.height(8.dp))
+OutlinedButton(onClick = { retryLast()}) { Text("重试")}
+}
+}
+}
+}
+}
+
+// 输入区
+Column(Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+if (usageText.isNotEmpty()) {
+Text(usageText, fontSize = 11.sp, color = Color.Gray)
+Spacer(Modifier.height(4.dp))
+}
+if (loadingAttachments) {
+Row(verticalAlignment = Alignment.CenterVertically) {
+CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+Spacer(Modifier.width(8.dp))
+Text("正在读取…", fontSize = 12.sp, color = Color.Gray)
+}
+Spacer(Modifier.height(4.dp))
+}
+attachError?.let { e ->
+Text(
+e, fontSize = 12.sp, color = Color.Red,
+modifier = Modifier.clickable { attachError = null}
+)
+Spacer(Modifier.height(4.dp))
+}
+if (pendingAttachments.isNotEmpty()) {
+Row(
+Modifier.horizontalScroll(rememberScrollState()),
+horizontalArrangement = Arrangement.spacedBy(8.dp)
+) {
+for (a in pendingAttachments) {
+AttachmentChip(a, onRemove = {
+pendingAttachments = pendingAttachments.filter { it.id!= a.id}
+})
+}
+}
+Spacer(Modifier.height(6.dp))
+}
+if (images.isNotEmpty()) {
+Row(
+Modifier.horizontalScroll(rememberScrollState()),
+horizontalArrangement = Arrangement.spacedBy(8.dp)
+) {
+images.forEachIndexed { i, b64 ->
+Box {
+val bmp = remember(b64) { decodeBase64Bitmap(b64)}
+if (bmp!= null) {
+Image(
+bitmap = bmp.asImageBitmap(),
+contentDescription = null,
+contentScale = ContentScale.Crop,
+modifier = Modifier
+.size(64.dp)
+.clip(RoundedCornerShape(8.dp))
+)
+}
+Text(
+"✕", color = Color.White, fontSize = 12.sp,
+modifier = Modifier
+.align(Alignment.TopEnd)
+.background(Color.Black.copy(alpha = 0.5f), CircleShape)
+.clickable {
+images = images.filterIndexed { idx, _ -> idx!= i}
+}
+.padding(horizontal = 5.dp, vertical = 1.dp)
+)
+}
+}
+}
+Spacer(Modifier.height(6.dp))
+}
+Row(verticalAlignment = Alignment.Bottom) {
+Text(
+"＋", fontSize = 20.sp, color = Color(0xFF2563EB),
+modifier = Modifier
+.glass(19)
+.clickable { showPlusMenu = true}
+.padding(horizontal = 12.dp, vertical = 8.dp)
+)
+Spacer(Modifier.width(8.dp))
+OutlinedTextField(
+value = input,
+onValueChange = { input = it},
+placeholder = { Text("发消息…")},
+modifier = Modifier
+.weight(1f)
+.heightIn(max = 150.dp),
+shape = RoundedCornerShape(22.dp),
+maxLines = 6
+)
+Spacer(Modifier.width(8.dp))
+if (streamJob!= null) {
+Text(
+"■", fontSize = 16.sp,
+modifier = Modifier
+.glass(19)
+.clickable { streamJob?.cancel()}
+.padding(horizontal = 13.dp, vertical = 10.dp)
+)
+} else {
+val canSend = (input.trimmed().isNotEmpty() || images.isNotEmpty() ||
+pendingAttachments.isNotEmpty()) &&!loadingAttachments
+Text(
+"↑", fontSize = 18.sp, fontWeight = FontWeight.Bold,
+color = if (canSend) Color.White else Color.Gray,
+modifier = Modifier
+.background(
+if (canSend) UserGradient else Brush.linearGradient(
+listOf(Color.LightGray, Color.LightGray)
+),
+CircleShape
+)
+.clickable(enabled = canSend) { send()}
+.padding(horizontal = 14.dp, vertical = 9.dp)
+)
+}
+}
+}
+}
+
+if (showPlusMenu) {
+AlertDialog(
+onDismissRequest = { showPlusMenu = false},
+title = { Text("添加")},
+text = {
+Column {
+TextButton(onClick = {
+showPlusMenu = false
+mediaLauncher.launch(arrayOf("image/*", "video/*"))
+}) { Text("照片或视频", fontSize = 16.sp)}
+TextButton(onClick = {
+showPlusMenu = false
+fileLauncher.launch(arrayOf("*/*"))
+}) { Text("文件", fontSize = 16.sp)}
+}
+},
+confirmButton = {
+TextButton(onClick = { showPlusMenu = false}) { Text("取消")}
+}
+)
+}
+
+if (showProviderMenu) {
+AlertDialog(
+onDismissRequest = { showProviderMenu = false},
+title = { Text("切换服务商")},
+text = {
+Column(Modifier.verticalScroll(rememberScrollState())) {
+for (p in store.providers) {
+TextButton(onClick = {
+store.setActive(p.id)
+lastUsage = null
+showProviderMenu = false
+}) {
+Text(
+"${if (p.id == store.activeID) "✓ " else "○ "}${p.name} · " +
+p.model.ifEmpty { "未选模型"}
+)
+}
+}
+HorizontalDivider()
+TextButton(onClick = {
+showProviderMenu = false
+onSettings()
+}) { Text("⚙ 管理服务商")}
+}
+},
+confirmButton = {
+TextButton(onClick = { showProviderMenu = false}) { Text("取消")}
+}
+)
+}
+}
+
+// MARK: - 消息行
+
+@Composable
+fun MessageRow(message: ChatMessage, isStreaming: Boolean, onContinue: (() -> Unit)?) {
+    val isUser = message.role == "user"
+    Row(Modifier.fillMaxWidth()) {
+        if (isUser) Spacer(Modifier.width(48.dp))
+        Column(
+            Modifier.weight(1f),
+            horizontalAlignment = if (isUser) Alignment.End else Alignment.Start,
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            message.videoFile?.let { vf -> VideoBubble(vf) }
+            message.attachments?.forEach { a -> AttachmentChip(a, onRemove = null) }
+            message.images?.forEach { b64 ->
+                val bmp = remember(b64) { decodeBase64Bitmap(b64) }
+                if (bmp != null) {
+                    Image(
+                        bitmap = bmp.asImageBitmap(),
+                        contentDescription = null,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .widthIn(max = 220.dp)
+                            .heightIn(max = 220.dp)
+                            .clip(RoundedCornerShape(20.dp))
+                    )
+                }
+            }
+            val reasoning = message.reasoning
+            if (!reasoning.isNullOrEmpty()) {
+                var expanded by remember(message.id) { mutableStateOf(false) }
+                Column(Modifier.fillMaxWidth()) {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clickable { expanded = !expanded }
+                            .padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "🧠 " + if (message.content.isEmpty() && isStreaming) "思考中…" else "思考过程",
+                            fontSize = 13.sp, color = Color.Gray,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(if (expanded) "⌄" else "›", color = Color.Gray)
+                    }
+                    if (expanded) {
+                        val scroll = rememberScrollState()
+                        LaunchedEffect(reasoning.length) {
+                            if (isStreaming) scroll.scrollTo(scroll.maxValue)
+                        }
+                        Box(
+                            Modifier
+                                .fillMaxWidth()
+                                .height(78.dp)
+                                .verticalScroll(scroll)
+                        ) {
+                            SelectionContainer {
+                                Text(reasoning, fontSize = 13.sp, color = Color.Gray)
+                            }
+                        }
+                    }
+                }
+            }
+            if (message.content.isNotEmpty()) {
+                if (isUser) {
+                    SelectionContainer {
+                        Text(
+                            inlineMarkdown(message.content),
+                            color = Color.White, fontSize = 16.sp,
+                            modifier = Modifier
+                                .background(UserGradient, RoundedCornerShape(20.dp))
+                                .padding(horizontal = 14.dp, vertical = 10.dp)
+                        )
+                    }
+                } else {
+                    Box(
+                        Modifier
+                            .glass(20)
+                            .padding(horizontal = 14.dp, vertical = 10.dp)
+                    ) {
+                        MarkdownText(message.content)
+                    }
+                }
+            } else if (isStreaming && reasoning.isNullOrEmpty()) {
+                TypingDots()
+            }
+            if (onContinue != null && !isStreaming) {
+                OutlinedButton(onClick = onContinue) {
+                    Text("↪ 接着写", fontSize = 12.sp)
+                }
+            }
+        }
+        if (!isUser) Spacer(Modifier.width(24.dp))
+    }
+}
+
+@Composable
+fun AttachmentChip(attachment: Attachment, onRemove: (() -> Unit)?) {
+    val ctx = LocalContext.current
+    var showPlayer by remember { mutableStateOf(false) }
+    Row(
+        Modifier
+            .widthIn(max = 260.dp)
+            .glass(14)
+            .clickable(enabled = attachment.videoFile != null) { showPlayer = true }
+            .padding(6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        val frame = attachment.frames?.firstOrNull()
+        val bmp = remember(frame) { frame?.let { decodeBase64Bitmap(it) } }
+        if (attachment.kind == "video" && bmp != null) {
+            Box(contentAlignment = Alignment.Center) {
+                Image(
+                    bitmap = bmp.asImageBitmap(),
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                )
+                Text("▶", color = Color.White, fontSize = 12.sp)
+            }
+        } else {
+            Text(
+                "📄", fontSize = 20.sp,
+                modifier = Modifier
+                    .size(36.dp)
+                    .padding(top = 4.dp),
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center
+            )
+        }
+        Spacer(Modifier.width(6.dp))
+        Column(Modifier.weight(1f, fill = false)) {
+            Text(attachment.name, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(
+                if (attachment.kind == "video") "视频 · ${attachment.frames?.size ?: 0} 张画面"
+                else "${attachment.note ?: "文件"} · ${attachment.text?.length ?: 0} 字",
+                fontSize = 11.sp, color = Color.Gray,
+                maxLines = 1, overflow = TextOverflow.Ellipsis
+            )
+        }
+        if (onRemove != null) {
+            Text(
+                "✕", color = Color.Gray,
+                modifier = Modifier
+                    .clickable { onRemove() }
+                    .padding(horizontal = 6.dp)
+            )
+        }
+    }
+    if (showPlayer && attachment.videoFile != null) {
+        VideoPlayerDialog(attachment.videoFile) { showPlayer = false }
+    }
+}
+
+@Composable
+fun VideoBubble(fileName: String) {
+    val ctx = LocalContext.current
+    var showPlayer by remember { mutableStateOf(false) }
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Box(
+            Modifier
+                .size(width = 260.dp, height = 300.dp)
+                .background(Color.Black, RoundedCornerShape(14.dp))
+                .clickable { showPlayer = true },
+            contentAlignment = Alignment.Center
+        ) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text("▶", color = Color.White, fontSize = 44.sp)
+                Text("点开播放", color = Color.White.copy(alpha = 0.8f), fontSize = 12.sp)
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            OutlinedButton(onClick = { showPlayer = true }) {
+                Text("▶ 播放", fontSize = 12.sp)
+            }
+            OutlinedButton(onClick = { shareVideo(ctx, fileName) }) {
+                Text("分享", fontSize = 12.sp)
+            }
+        }
+    }
+    if (showPlayer) {
+        VideoPlayerDialog(fileName) { showPlayer = false }
+    }
+}
+
+fun shareVideo(ctx: Context, fileName: String) {
+    try {
+        val file = VideoFiles.file(ctx, fileName)
+        val uri = FileProvider.getUriForFile(ctx, ctx.packageName + ".fileprovider", file)
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "video/*"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        ctx.startActivity(Intent.createChooser(intent, "分享视频"))
+    } catch (e: Exception) {
+        Toast.makeText(ctx, "分享失败：${e.message}", Toast.LENGTH_SHORT).show()
+    }
+}
+
+@Composable
+fun VideoPlayerDialog(fileName: String, onDismiss: () -> Unit) {
+    val ctx = LocalContext.current
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(shape = RoundedCornerShape(16.dp), color = Color.Black) {
+            Column {
+                AndroidView(
+                    factory = { c ->
+                        android.widget.VideoView(c).apply {
+                            setVideoPath(VideoFiles.file(c, fileName).absolutePath)
+                            val controller = android.widget.MediaController(c)
+                            controller.setAnchorView(this)
+                            setMediaController(controller)
+                            setOnPreparedListener { it.start() }
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(420.dp)
+                )
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    TextButton(onClick = { shareVideo(ctx, fileName) }) {
+                        Text("分享", color = Color.White)
+                    }
+                    TextButton(onClick = onDismiss) {
+                        Text("关闭", color = Color.White)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// MARK: - 设置
+
+@Composable
+fun SectionCard(title: String, footer: String? = null, content: @Composable () -> Unit) {
+    Column(Modifier.fillMaxWidth()) {
+        Text(title, fontSize = 13.sp, color = Color.Gray, modifier = Modifier.padding(start = 4.dp, bottom = 6.dp))
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .glass(16)
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) { content() }
+        if (footer != null) {
+            Text(footer, fontSize = 12.sp, color = Color.Gray, modifier = Modifier.padding(start = 4.dp, top = 6.dp))
+        }
+    }
+}
+
+@Composable
+fun ProviderEditDialog(
+    store: Store,
+    provider: Provider?,
+    onDismiss: () -> Unit,
+    onSaved: () -> Unit
+) {
+    val ctx = LocalContext.current
+    var name by remember { mutableStateOf(provider?.name ?: "") }
+    var key by remember { mutableStateOf(provider?.let { store.keyFor(it) } ?: "") }
+    var baseURL by remember { mutableStateOf(provider?.baseURL ?: "") }
+    var showKey by remember { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(if (provider == null) "添加服务商" else "编辑服务商") },
+        text = {
+            Column(
+                Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                OutlinedTextField(
+                    value = name, onValueChange = { name = it },
+                    label = { Text("名字") },
+                    placeholder = { Text("给这一套起个名字，比如 DeepSeek") },
+                    singleLine = true, modifier = Modifier.fillMaxWidth()
+                )
+                Column {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedTextField(
+                            value = key, onValueChange = { key = it },
+                            label = { Text("API Key（sk）") },
+                            placeholder = { Text("sk-...") },
+                            singleLine = true,
+                            visualTransformation = if (showKey) VisualTransformation.None
+                            else PasswordVisualTransformation(),
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = { showKey = !showKey }) {
+                            Text(if (showKey) "隐藏" else "显示")
+                        }
+                    }
+                    TextButton(onClick = {
+                        val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        val text = cm.primaryClip?.getItemAt(0)?.coerceToText(ctx)?.toString()
+                        if (!text.isNullOrEmpty()) key = text.trimmed()
+                    }) { Text("从剪贴板粘贴") }
+                }
+                Column {
+                    OutlinedTextField(
+                        value = baseURL, onValueChange = { baseURL = it },
+                        label = { Text("接口地址") },
+                        placeholder = { Text("https://api.openai.com/v1") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        for ((label, url) in PRESETS) {
+                            OutlinedButton(onClick = { baseURL = url }) {
+                                Text(label, fontSize = 12.sp)
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                if (provider != null) {
+                    store.updateProvider(provider, name.trimmed(), baseURL.trimmed(), key.trimmed())
+                } else {
+                    store.addProvider(name.trimmed(), baseURL.trimmed(), key.trimmed())
+                }
+                onSaved()
+                onDismiss()
+            }) { Text("保存") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
+        }
+    )
+}
+
+@Composable
+fun ModelPickerDialog(models: List<String>, selected: String, onPick: (String) -> Unit, onDismiss: () -> Unit) {
+    var query by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("选择模型") },
+        text = {
+            Column {
+                OutlinedTextField(
+                    value = query, onValueChange = { query = it },
+                    placeholder = { Text("搜索") },
+                    singleLine = true, modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(8.dp))
+                LazyColumn(Modifier.heightIn(max = 420.dp)) {
+                    val filtered = models.filter {
+                        query.isEmpty() || it.contains(query, ignoreCase = true)
+                    }
+                    items(filtered, key = { it }) { m ->
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    onPick(m)
+                                    onDismiss()
+                                }
+                                .padding(vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(m, modifier = Modifier.weight(1f), fontSize = 14.sp)
+                            if (m == selected) Text("✓", color = Color(0xFF2563EB))
+                        }
+                        HorizontalDivider(color = Color.Black.copy(alpha = 0.06f))
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
+        }
+    )
+}
+
+@Composable
+fun SettingsScreen(store: Store, onDone: () -> Unit) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var models by remember { mutableStateOf(store.active.models) }
+    var loadingModels by remember { mutableStateOf(false) }
+    var testing by remember { mutableStateOf(false) }
+    var status by remember { mutableStateOf<String?>(null) }
+    var editingProvider by remember { mutableStateOf<Provider?>(null) }
+    var addingProvider by remember { mutableStateOf(false) }
+    var deletingProvider by remember { mutableStateOf<Provider?>(null) }
+    var confirmClear by remember { mutableStateOf(false) }
+    var pickChatModel by remember { mutableStateOf(false) }
+    var pickVideoModel by remember { mutableStateOf(false) }
+    var pickVideoProvider by remember { mutableStateOf(false) }
+    var pickEffort by remember { mutableStateOf(false) }
+
+    val effortLabels = listOf(
+        "auto" to "自动（模型默认）",
+        "none" to "不思考（最快）",
+        "low" to "低",
+        "medium" to "中",
+        "high" to "高",
+        "max" to "拉满"
+    )
+
+    Column(Modifier.fillMaxSize()) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Spacer(Modifier.width(64.dp))
+            Text(
+                "设置", fontSize = 18.sp, fontWeight = FontWeight.Bold,
+                modifier = Modifier.weight(1f),
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center
+            )
+            Text(
+                "完成", fontSize = 15.sp, color = Color(0xFF2563EB),
+                modifier = Modifier
+                    .glass(19)
+                    .clickable { onDone() }
+                    .padding(horizontal = 14.dp, vertical = 7.dp)
+            )
+        }
+
+        Column(
+            Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 14.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(18.dp)
+        ) {
+            SectionCard("服务商（可存多套）") {
+                for (p in store.providers) {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                store.setActive(p.id)
+                                models = p.models
+                                status = null
+                            }
+                            .padding(vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            if (p.id == store.activeID) "✓" else "○",
+                            color = if (p.id == store.activeID) Color(0xFF2563EB) else Color.Gray,
+                            fontSize = 18.sp
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(p.name, fontSize = 16.sp)
+                            Text(
+                                "${p.model.ifEmpty { "未选模型" }} · ${APIClient.normalize(p.baseURL)}",
+                                fontSize = 12.sp, color = Color.Gray,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Text(
+                            "✎", color = Color(0xFF2563EB), fontSize = 17.sp,
+                            modifier = Modifier
+                                .clickable { editingProvider = p }
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                        if (store.providers.size > 1) {
+                            Text(
+                                "🗑", fontSize = 15.sp,
+                                modifier = Modifier
+                                    .clickable { deletingProvider = p }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                }
+                TextButton(onClick = { addingProvider = true }) {
+                    Text("＋ 添加服务商", fontSize = 16.sp)
+                }
+            }
+
+            SectionCard("聊天模型") {
+                OutlinedTextField(
+                    value = store.active.model,
+                    onValueChange = { v -> store.updateActive { it.copy(model = v) } },
+                    placeholder = { Text("模型名，比如 gpt-4o-mini") },
+                    singleLine = true, modifier = Modifier.fillMaxWidth()
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(
+                        enabled = !loadingModels,
+                        onClick = {
+                            if (store.trimmedKey.isEmpty()) {
+                                status = "先填 sk"
+                                return@TextButton
+                            }
+                            loadingModels = true
+                            scope.launch {
+                                try {
+                                    val list = APIClient(store.active.baseURL, store.trimmedKey).listModels()
+                                    models = list
+                                    store.updateActive { it.copy(models = list) }
+                                    if (store.active.model.trimmed().isEmpty() && list.isNotEmpty()) {
+                                        store.updateActive { it.copy(model = list.first()) }
+                                    }
+                                    status = "拿到 ${list.size} 个模型"
+                                } catch (e: Exception) {
+                                    status = "获取失败：" + friendlyError(e)
+                                }
+                                loadingModels = false
+                            }
+                        }
+                    ) { Text("获取模型列表") }
+                    if (loadingModels) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                }
+                if (models.isNotEmpty()) {
+                    TextButton(onClick = { pickChatModel = true }) {
+                        Text("从列表选（${models.size} 个）›")
+                    }
+                }
+            }
+
+            SectionCard("生视频") {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clickable { pickVideoProvider = true }
+                        .padding(vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("用哪套服务商生视频", modifier = Modifier.weight(1f))
+                    Text(
+                        (if (store.videoProviderID == null) "跟当前聊天同一套"
+                        else store.videoProvider.name) + " ⌄",
+                        color = Color.Gray
+                    )
+                }
+                OutlinedTextField(
+                    value = store.videoProvider.videoModel ?: "",
+                    onValueChange = { v -> store.setVideoModel(v, store.videoProvider) },
+                    placeholder = { Text("能生视频的模型名") },
+                    singleLine = true, modifier = Modifier.fillMaxWidth()
+                )
+                if (models.isNotEmpty()) {
+                    TextButton(onClick = { pickVideoModel = true }) {
+                        Text("从列表选（${models.size} 个）›")
+                    }
+                }
+            }
+
+            SectionCard("连接") {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(
+                        enabled = !testing,
+                        onClick = {
+                            if (!store.isReady) {
+                                status = "先填 sk 和模型名"
+                                return@TextButton
+                            }
+                            testing = true
+                            scope.launch {
+                                var reply = ""
+                                try {
+                                    val client = APIClient(store.active.baseURL, store.trimmedKey)
+                                    val msgs = JSONArray().put(
+                                        JSONObject().put("role", "user").put("content", "只回复两个字：通了")
+                                    )
+                                    client.stream(store.active.model.trimmed(), msgs, "auto") { ev ->
+                                        if (ev is StreamEvent.Content) reply += ev.s
+                                    }
+                                    status = "✅ 能用，模型回复：" + reply.take(100)
+                                } catch (e: Exception) {
+                                    status = "❌ " + friendlyError(e)
+                                }
+                                testing = false
+                            }
+                        }
+                    ) { Text("测试连接") }
+                    if (testing) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                }
+                status?.let { s ->
+                    SelectionContainer { Text(s, fontSize = 13.sp) }
+                }
+            }
+
+            SectionCard("高级") {
+                OutlinedTextField(
+                    value = store.systemPrompt,
+                    onValueChange = { store.setSystemPrompt(it) },
+                    placeholder = { Text("系统提示词（可不填）") },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 80.dp)
+                )
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clickable { pickEffort = true }
+                        .padding(vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("思考强度", modifier = Modifier.weight(1f))
+                    Text(
+                        (effortLabels.firstOrNull { it.first == store.reasoningEffort }?.second ?: "自动") + " ⌄",
+                        color = Color.Gray
+                    )
+                }
+            }
+
+            SectionCard("危险区") {
+                TextButton(onClick = { confirmClear = true }) {
+                    Text("清空所有对话", color = Color.Red)
+                }
+            }
+
+            SectionCard("关于") {
+                TextButton(onClick = {
+                    try {
+                        ctx.startActivity(
+                            Intent(
+                                Intent.ACTION_VIEW,
+                                Uri.parse("https://github.com/jiajiaxiang2691/jijian-ai/issues/new")
+                            )
+                        )
+                    } catch (e: Exception) {
+                        Toast.makeText(ctx, "打不开浏览器", Toast.LENGTH_SHORT).show()
+                    }
+                }) { Text("🐞 反馈") }
+                TextButton(onClick = {
+                    val intent = Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(
+                            Intent.EXTRA_TEXT,
+                            "极简AI 下载：https://github.com/jiajiaxiang2691/jijian-ai/releases/latest"
+                        )
+                    }
+                    ctx.startActivity(Intent.createChooser(intent, "分享"))
+                }) { Text("分享") }
+                Row(Modifier.fillMaxWidth()) {
+                    Text("版本", modifier = Modifier.weight(1f))
+                    Text("1.6.5", color = Color.Gray)
+                }
+            }
+            Spacer(Modifier.height(24.dp))
+        }
+    }
+
+    if (addingProvider) {
+        ProviderEditDialog(store, null, onDismiss = { addingProvider = false }) {
+            models = emptyList()
+            status = null
+        }
+    }
+    editingProvider?.let { p ->
+        ProviderEditDialog(store, p, onDismiss = { editingProvider = null }) {
+            models = store.active.models
+            status = null
+        }
+    }
+    deletingProvider?.let { p ->
+        AlertDialog(
+            onDismissRequest = { deletingProvider = null },
+            title = { Text("删除服务商") },
+            text = { Text("确定删除「${p.name}」吗？它的 sk 也会一起删掉。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    store.deleteProvider(p)
+                    models = store.active.models
+                    deletingProvider = null
+                }) { Text("删除", color = Color.Red) }
+            },
+            dismissButton = {
+                TextButton(onClick = { deletingProvider = null }) { Text("取消") }
+            }
+        )
+    }
+    if (confirmClear) {
+        AlertDialog(
+            onDismissRequest = { confirmClear = false },
+            title = { Text("确定清空所有对话？") },
+            confirmButton = {
+                TextButton(onClick = {
+                    store.deleteAllConversations()
+                    confirmClear = false
+                }) { Text("清空", color = Color.Red) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmClear = false }) { Text("取消") }
+            }
+        )
+    }
+    if (pickChatModel) {
+        ModelPickerDialog(
+            models = models,
+            selected = store.active.model,
+            onPick = { m -> store.updateActive { it.copy(model = m) } },
+            onDismiss = { pickChatModel = false }
+        )
+    }
+    if (pickVideoModel) {
+        ModelPickerDialog(
+            models = models,
+            selected = store.videoProvider.videoModel ?: "",
+            onPick = { m -> store.setVideoModel(m, store.videoProvider) },
+            onDismiss = { pickVideoModel = false }
+        )
+    }
+    if (pickVideoProvider) {
+        AlertDialog(
+            onDismissRequest = { pickVideoProvider = false },
+            title = { Text("用哪套服务商生视频") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    TextButton(onClick = {
+                        store.setVideoProvider(null)
+                        models = store.videoProvider.models
+                        pickVideoProvider = false
+                    }) {
+                        Text((if (store.videoProviderID == null) "✓ " else "○ ") + "跟当前聊天同一套")
+                    }
+                    for (p in store.providers) {
+                        TextButton(onClick = {
+                            store.setVideoProvider(p.id)
+                            models = store.videoProvider.models
+                            pickVideoProvider = false
+                        }) {
+                            Text((if (store.videoProviderID == p.id) "✓ " else "○ ") + p.name)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { pickVideoProvider = false }) { Text("取消") }
+            }
+        )
+    }
+    if (pickEffort) {
+        AlertDialog(
+            onDismissRequest = { pickEffort = false },
+            title = { Text("思考强度") },
+            text = {
+                Column {
+                    for ((value, label) in effortLabels) {
+                        TextButton(onClick = {
+                            store.setReasoningEffort(value)
+                            pickEffort = false
+                        }) {
+                            Text((if (store.reasoningEffort == value) "✓ " else "○ ") + label)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { pickEffort = false }) { Text("取消") }
+            }
+        )
+    }
+}
