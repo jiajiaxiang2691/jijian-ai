@@ -532,8 +532,70 @@ extension APIClient {
         do {
             return parseJob(try await jsonRequest("/videos", method: "POST", body: body))
         } catch let e as APIError where e.status == 404 || e.status == 405 {
-            return parseJob(try await jsonRequest("/video/generations", method: "POST", body: body))
+            do {
+                return parseJob(try await jsonRequest("/video/generations", method: "POST", body: body))
+            } catch let e2 as APIError where e2.status == 404 || e2.status == 405 {
+                // 这套接口没有生视频专用通道，改走聊天通道直接要视频
+                return try await videoViaChat(model: model, prompt: prompt, size: size,
+                                              seconds: seconds, image: image)
+            }
         }
+    }
+
+    /// 有些中转站的视频是在聊天里生成的：发一条聊天请求，回复里带视频链接或 base64
+    func videoViaChat(model: String, prompt: String, size: String, seconds: Int, image: Data?) async throws -> VideoJob {
+        var content: [[String: Any]] = [["type": "text",
+            "text": "请生成一个视频：\(prompt)\n规格：\(size)，约 \(seconds) 秒。请直接输出视频文件，不要只回复文字描述。"]]
+        if let image {
+            content.append(["type": "image_url",
+                            "image_url": ["url": "data:image/jpeg;base64," + image.base64EncodedString()]])
+        }
+        let obj = try await jsonRequest("/chat/completions", method: "POST",
+                                        body: ["model": model,
+                                               "messages": [["role": "user", "content": content]]])
+        let text = Self.chatText(obj)
+        if let url = Self.firstVideoURL(in: text) {
+            return VideoJob(id: "", status: "completed", progress: 100, url: url)
+        }
+        if let data = Self.embeddedVideo(in: text), data.count > 10000 {
+            let name = try VideoFiles.save(data)
+            return VideoJob(id: "", status: "completed", progress: 100, url: "file:" + name)
+        }
+        let shown = text.trimmed.isEmpty ? "（空回复）" : String(text.prefix(300))
+        throw APIError(message: "这套 sk 的接口没有生视频通道，聊天通道也只回了文字，没给视频。模型在 ChatGPT 里能生视频，是因为 ChatGPT 后台另外挂了生视频工具；这个中转站只转了聊天。模型原话：\(shown)")
+    }
+
+    static func chatText(_ obj: [String: Any]) -> String {
+        guard let choices = obj["choices"] as? [[String: Any]],
+              let msg = choices.first?["message"] as? [String: Any] else { return "" }
+        if let t = msg["content"] as? String { return t }
+        if let parts = msg["content"] as? [[String: Any]] {
+            return parts.compactMap { ($0["text"] as? String) ?? ($0["video_url"] as? [String: Any])?["url"] as? String }
+                .joined(separator: "\n")
+        }
+        return ""
+    }
+
+    static func firstVideoURL(in text: String) -> String? {
+        let pattern = #"https?://[^\s"'<>\])}]+"#
+        guard let re = try? NSRegularExpression(pattern: pattern) else { return nil }
+        let ns = text as NSString
+        for m in re.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
+            let u = ns.substring(with: m.range)
+            let low = u.lowercased()
+            if low.contains(".mp4") || low.contains(".mov") || low.contains(".webm")
+                || low.contains("video") || low.contains("/files/") || low.contains("download") {
+                return u
+            }
+        }
+        return nil
+    }
+
+    static func embeddedVideo(in text: String) -> Data? {
+        guard let r = text.range(of: "base64,") else { return nil }
+        let tail = text[r.upperBound...].prefix { $0.isLetter || $0.isNumber || $0 == "+" || $0 == "/" || $0 == "=" }
+        guard tail.count > 20000 else { return nil }
+        return Data(base64Encoded: String(tail))
     }
 
     func videoStatus(id: String) async throws -> VideoJob {
@@ -545,6 +607,9 @@ extension APIClient {
     }
 
     func downloadVideo(job: VideoJob) async throws -> Data {
+        if let u = job.url, u.hasPrefix("file:") {
+            return try Data(contentsOf: VideoFiles.url(String(u.dropFirst(5))))
+        }
         if let u = job.url, let url = URL(string: u) {
             let (data, resp) = try await URLSession.shared.data(from: url)
             if let h = resp as? HTTPURLResponse, (200..<300).contains(h.statusCode), data.count > 10000 {
