@@ -2338,10 +2338,7 @@ struct SettingsView: View {
                         Label("添加服务商", systemImage: "plus.circle")
                     }
                 } header: {
-                    Text("服务商（可存多套）")
-                } footer: {
-                    Text("点一套就切换，聊天页右上角也能切。点铅笔编辑名字、sk 和接口地址，左滑删除。")
-                }
+                    Text("服务商（可存多套）") }
 
                 Section {
                     TextField("模型名，比如 gpt-4o-mini", text: $settings.model)
@@ -2380,10 +2377,7 @@ struct SettingsView: View {
                         }
                     }
                 } header: {
-                    Text("生视频")
-                } footer: {
-                    Text("聊天和生视频可以用不同的服务商：上面选生视频用哪套，下面填那套里能生成视频的模型（名字一般带 sora、veo、kling、video），留空会自动识别。聊天里打字说“生成一个视频：…”就生成。")
-                }
+                    Text("生视频") }
 
                 Section {
                     Button {
@@ -2442,10 +2436,7 @@ struct SettingsView: View {
                             .foregroundColor(.secondary)
                     }
                 } header: {
-                    Text("关于")
-                } footer: {
-                    Text("朋友下载后需要自签安装（AltStore / Sideloadly，免费签名 7 天）。遇到问题点上面反馈，写清怎么复现就行。")
-                }
+                    Text("关于") }
             }
             .scrollContentBackground(.hidden)
             .background { AppBackdrop() }
