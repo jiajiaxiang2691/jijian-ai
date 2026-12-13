@@ -261,6 +261,23 @@ final class AppSettings: ObservableObject {
         return p
     }
 
+    func addProvider(name: String, baseURL: String, key: String) -> Provider {
+        let p = Provider(name: name.isEmpty ? "服务商 \(providers.count + 1)" : name,
+                         baseURL: baseURL.isEmpty ? "https://api.openai.com/v1" : baseURL)
+        providers.append(p)
+        setKey(key, for: p)
+        activeID = p.id
+        return p
+    }
+
+    func updateProvider(_ p: Provider, name: String, baseURL: String, key: String) {
+        guard let i = providers.firstIndex(where: { $0.id == p.id }) else { return }
+        providers[i].name = name.isEmpty ? providers[i].name : name
+        providers[i].baseURL = baseURL.isEmpty ? providers[i].baseURL : baseURL
+        setKey(key, for: providers[i])
+        objectWillChange.send()
+    }
+
     func deleteProvider(_ p: Provider) {
         guard providers.count > 1 else { return }
         Keychain.set("", for: "key-\(p.id.uuidString)")
@@ -2078,6 +2095,107 @@ struct MessageRow: View {
     }
 }
 
+
+// MARK: - 添加 / 编辑服务商
+
+struct ProviderEditView: View {
+    @EnvironmentObject var settings: AppSettings
+    @Environment(\.dismiss) private var dismiss
+    let provider: Provider?   // nil = 添加新的
+    var onSaved: () -> Void
+    @State private var name = ""
+    @State private var key = ""
+    @State private var baseURL = ""
+    @State private var showKey = false
+
+    private let presets: [(String, String)] = [
+        ("OpenAI", "https://api.openai.com/v1"),
+        ("DeepSeek", "https://api.deepseek.com/v1"),
+        ("硅基流动", "https://api.siliconflow.cn/v1"),
+        ("OpenRouter", "https://openrouter.ai/api/v1"),
+        ("Groq", "https://api.groq.com/openai/v1"),
+        ("Gemini", "https://generativelanguage.googleapis.com/v1beta/openai"),
+    ]
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("给这一套起个名字，比如 DeepSeek", text: $name)
+                } header: { Text("名字") }
+
+                Section {
+                    HStack {
+                        Group {
+                            if showKey {
+                                TextField("sk-...", text: $key)
+                            } else {
+                                SecureField("sk-...", text: $key)
+                            }
+                        }
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        Button { showKey.toggle() } label: {
+                            Image(systemName: showKey ? "eye.slash" : "eye")
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                    Button("从剪贴板粘贴") {
+                        if let s = UIPasteboard.general.string { key = s.trimmed }
+                    }
+                } header: { Text("API Key（sk）") } footer: {
+                    Text("只保存在这台手机的钥匙串里。")
+                }
+
+                Section {
+                    TextField("https://api.openai.com/v1", text: $baseURL)
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack {
+                            ForEach(presets, id: \.0) { p in
+                                Button(p.0) { baseURL = p.1 }
+                                    .buttonStyle(.bordered)
+                                    .font(.caption)
+                            }
+                        }
+                    }
+                } header: { Text("接口地址") } footer: {
+                    Text("支持所有 OpenAI 兼容接口（中转站一般填域名就行）。")
+                }
+            }
+            .navigationTitle(provider == nil ? "添加服务商" : "编辑服务商")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") {
+                        if let p = provider {
+                            settings.updateProvider(p, name: name.trimmed,
+                                                    baseURL: baseURL.trimmed, key: key.trimmed)
+                        } else {
+                            _ = settings.addProvider(name: name.trimmed,
+                                                     baseURL: baseURL.trimmed, key: key.trimmed)
+                        }
+                        onSaved()
+                        dismiss()
+                    }
+                }
+            }
+            .onAppear {
+                if let p = provider {
+                    name = p.name
+                    baseURL = p.baseURL
+                    key = settings.key(for: p)
+                }
+            }
+        }
+    }
+}
+
 // MARK: - Settings view
 
 struct SettingsView: View {
@@ -2090,6 +2208,8 @@ struct SettingsView: View {
     @State private var status: String?
     @State private var showKey = false
     @State private var confirmClear = false
+    @State private var editingProvider: Provider?
+    @State private var addingProvider = false
 
     private var nameBinding: Binding<String> {
         Binding(get: { settings.active.name },
@@ -2123,6 +2243,11 @@ struct SettingsView: View {
                                     Text("\(p.model.isEmpty ? "未选模型" : p.model) · \(APIClient.normalize(p.baseURL))")
                                         .font(.caption).foregroundColor(.secondary).lineLimit(1)
                                 }
+                                Spacer()
+                                Button { editingProvider = p } label: {
+                                    Image(systemName: "pencil").foregroundColor(.accentColor)
+                                }
+                                .buttonStyle(.borderless)
                             }
                         }
                     }
@@ -2131,16 +2256,14 @@ struct SettingsView: View {
                         models = settings.savedModels
                     }
                     Button {
-                        _ = settings.addProvider()
-                        models = []
-                        status = nil
+                        addingProvider = true
                     } label: {
-                        Label("添加一套 sk", systemImage: "plus.circle")
+                        Label("添加服务商", systemImage: "plus.circle")
                     }
                 } header: {
                     Text("服务商（可存多套）")
                 } footer: {
-                    Text("点一套就切换，聊天页右上角也能切。左滑可以删。下面编辑的是打勾的这一套。")
+                    Text("点一套就切换，聊天页右上角也能切。点铅笔编辑，左滑删除。下面编辑的是打勾的这一套。")
                 }
 
                 Section {
@@ -2275,6 +2398,12 @@ struct SettingsView: View {
             }
             .scrollContentBackground(.hidden)
             .background { AppBackdrop() }
+            .sheet(isPresented: $addingProvider) {
+                ProviderEditView(provider: nil) { models = []; status = nil }
+            }
+            .sheet(item: $editingProvider) { p in
+                ProviderEditView(provider: p) { models = settings.savedModels; status = nil }
+            }
             .navigationTitle("设置")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
