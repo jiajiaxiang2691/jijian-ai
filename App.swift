@@ -7,6 +7,8 @@ import CoreTransferable
 import AVFoundation
 import PDFKit
 import Compression
+import AVKit
+import Photos
 
 // MARK: - App
 
@@ -33,6 +35,7 @@ struct ChatMessage: Identifiable, Codable, Equatable {
     var reasoning: String? = nil
     var images: [Data]? = nil
     var attachments: [Attachment]? = nil
+    var videoFile: String? = nil
     var date = Date()
 
     var fullText: String {
@@ -124,6 +127,7 @@ struct Provider: Identifiable, Codable, Equatable {
     var baseURL: String
     var model: String = ""
     var models: [String] = []
+    var videoModel: String? = nil
 }
 
 final class AppSettings: ObservableObject {
@@ -200,6 +204,7 @@ final class AppSettings: ObservableObject {
     var baseURL: String { get { active.baseURL } set { var p = active; p.baseURL = newValue; active = p } }
     var model: String { get { active.model } set { var p = active; p.model = newValue; active = p } }
     var savedModels: [String] { get { active.models } set { var p = active; p.models = newValue; active = p } }
+    var videoModel: String { get { active.videoModel ?? "" } set { var p = active; p.videoModel = newValue; active = p } }
 
     var trimmedKey: String { apiKey.trimmingCharacters(in: .whitespacesAndNewlines) }
     var isReady: Bool { !trimmedKey.isEmpty && !model.trimmingCharacters(in: .whitespaces).isEmpty }
@@ -397,6 +402,154 @@ struct APIClient {
                 }
             }
             continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+}
+
+// MARK: - Video generation
+
+struct VideoJob {
+    var id: String
+    var status: String
+    var progress: Int? = nil
+    var url: String? = nil
+}
+
+extension APIClient {
+    private func jsonRequest(_ path: String, method: String, body: [String: Any]? = nil) async throws -> [String: Any] {
+        var r = try makeRequest(path, method: method)
+        if let body { r.httpBody = try JSONSerialization.data(withJSONObject: body) }
+        let (data, resp) = try await URLSession.shared.data(for: r)
+        if let h = resp as? HTTPURLResponse, !(200..<300).contains(h.statusCode) {
+            throw APIError(message: APIClient.errorText(data), status: h.statusCode)
+        }
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw APIError(message: "返回格式看不懂：" + APIClient.errorText(data))
+        }
+        if obj["error"] != nil { throw APIError(message: APIClient.errorText(data)) }
+        return obj
+    }
+
+    private func parseJob(_ obj: [String: Any]) -> VideoJob {
+        let inner = (obj["data"] as? [String: Any]) ?? obj
+        var url: String? = nil
+        for key in ["video_url", "url", "download_url", "output_url", "result_url"] {
+            if let v = inner[key] as? String, v.hasPrefix("http") { url = v; break }
+        }
+        if url == nil, let arr = inner["data"] as? [[String: Any]], let v = arr.first?["url"] as? String { url = v }
+        if url == nil, let out = inner["output"] as? [String: Any], let v = out["url"] as? String { url = v }
+        if url == nil, let out = inner["output"] as? [String], let v = out.first, v.hasPrefix("http") { url = v }
+        let id = (inner["id"] as? String) ?? (inner["task_id"] as? String) ?? (obj["id"] as? String) ?? ""
+        let status = ((inner["status"] as? String) ?? (obj["status"] as? String) ?? "").lowercased()
+        let progress = (inner["progress"] as? Int) ?? (obj["progress"] as? Int)
+        return VideoJob(id: id, status: status, progress: progress, url: url)
+    }
+
+    func createVideo(model: String, prompt: String, size: String, seconds: Int, image: Data?) async throws -> VideoJob {
+        var body: [String: Any] = ["model": model, "prompt": prompt]
+        if !size.isEmpty { body["size"] = size }
+        if seconds > 0 { body["seconds"] = seconds; body["duration"] = seconds }
+        if let image {
+            body["image"] = "data:image/jpeg;base64," + image.base64EncodedString()
+            body["image_url"] = "data:image/jpeg;base64," + image.base64EncodedString()
+        }
+        do {
+            return parseJob(try await jsonRequest("/videos", method: "POST", body: body))
+        } catch let e as APIError where e.status == 404 || e.status == 405 {
+            return parseJob(try await jsonRequest("/video/generations", method: "POST", body: body))
+        }
+    }
+
+    func videoStatus(id: String) async throws -> VideoJob {
+        do {
+            return parseJob(try await jsonRequest("/videos/\(id)", method: "GET"))
+        } catch let e as APIError where e.status == 404 || e.status == 405 {
+            return parseJob(try await jsonRequest("/video/generations/\(id)", method: "GET"))
+        }
+    }
+
+    func downloadVideo(job: VideoJob) async throws -> Data {
+        if let u = job.url, let url = URL(string: u) {
+            let (data, resp) = try await URLSession.shared.data(from: url)
+            if let h = resp as? HTTPURLResponse, (200..<300).contains(h.statusCode), data.count > 10000 {
+                return data
+            }
+        }
+        for path in ["/videos/\(job.id)/content", "/videos/\(job.id)/download"] {
+            if let r = try? makeRequest(path, method: "GET"),
+               let (data, resp) = try? await URLSession.shared.data(for: r),
+               let h = resp as? HTTPURLResponse, (200..<300).contains(h.statusCode), data.count > 10000 {
+                return data
+            }
+        }
+        throw APIError(message: "视频生成好了，但下载不下来（接口没给下载地址）")
+    }
+}
+
+enum VideoFiles {
+    static var dir: URL {
+        let d = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("videos", isDirectory: true)
+        try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        return d
+    }
+    static func save(_ data: Data) throws -> String {
+        let name = UUID().uuidString + ".mp4"
+        try data.write(to: dir.appendingPathComponent(name))
+        return name
+    }
+    static func url(_ name: String) -> URL { dir.appendingPathComponent(name) }
+}
+
+struct VideoBubble: View {
+    let fileName: String
+    @State private var player: AVPlayer?
+    @State private var saved = false
+    @State private var saveError: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            VideoPlayer(player: player)
+                .frame(width: 260, height: 300)
+                .clipShape(RoundedRectangle(cornerRadius: 14))
+                .onAppear {
+                    if player == nil { player = AVPlayer(url: VideoFiles.url(fileName)) }
+                }
+            HStack(spacing: 12) {
+                Button {
+                    saveToAlbum()
+                } label: {
+                    Label(saved ? "已存相册" : "存到相册", systemImage: saved ? "checkmark.circle.fill" : "square.and.arrow.down")
+                        .font(.caption)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                ShareLink(item: VideoFiles.url(fileName)) {
+                    Label("分享", systemImage: "square.and.arrow.up").font(.caption)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+            if let e = saveError {
+                Text(e).font(.caption2).foregroundColor(.red)
+            }
+        }
+    }
+
+    private func saveToAlbum() {
+        let url = VideoFiles.url(fileName)
+        PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
+            guard status == .authorized || status == .limited else {
+                DispatchQueue.main.async { saveError = "没给相册权限，去设置里打开" }
+                return
+            }
+            PHPhotoLibrary.shared().performChanges({
+                PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: url)
+            }) { ok, err in
+                DispatchQueue.main.async {
+                    if ok { saved = true } else { saveError = err?.localizedDescription ?? "存相册失败" }
+                }
+            }
         }
     }
 }
@@ -925,6 +1078,9 @@ struct ChatView: View {
     @State private var showSettings = false
     @State private var lastUsage: (prompt: Int, completion: Int)?
     @State private var lastFinish: String?
+    @State private var videoMode = false
+    @State private var videoSize = "720x1280"
+    @State private var videoSeconds = 10
 
     private var conversation: Conversation? {
         store.conversations.first { $0.id == conversationID }
@@ -1087,6 +1243,33 @@ struct ChatView: View {
                     .padding(.horizontal, 8)
                 }
             }
+            if videoMode {
+                HStack(spacing: 8) {
+                    Label("生成视频", systemImage: "video.fill").font(.caption).foregroundColor(.accentColor)
+                    Picker("比例", selection: $videoSize) {
+                        Text("竖屏 9:16").tag("720x1280")
+                        Text("横屏 16:9").tag("1280x720")
+                        Text("方形 1:1").tag("1024x1024")
+                    }
+                    .pickerStyle(.menu).font(.caption)
+                    Picker("时长", selection: $videoSeconds) {
+                        Text("5 秒").tag(5)
+                        Text("10 秒").tag(10)
+                        Text("15 秒").tag(15)
+                    }
+                    .pickerStyle(.menu).font(.caption)
+                    Spacer()
+                    Button { videoMode = false } label: { Image(systemName: "xmark.circle.fill") }
+                        .foregroundColor(.secondary)
+                }
+                .padding(.horizontal, 12)
+                Text(settings.videoModel.trimmed.isEmpty
+                     ? "还没选生视频模型：去设置 → 生视频模型，填这套 sk 里能生视频的模型名"
+                     : "模型：\(settings.videoModel)\(images.isEmpty ? "" : " · 已附图，将作首帧")")
+                    .font(.caption2).foregroundColor(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12)
+            }
             HStack(alignment: .bottom, spacing: 8) {
                 Menu {
                     Button { showPhotoPicker = true } label: {
@@ -1095,12 +1278,17 @@ struct ChatView: View {
                     Button { showFileImporter = true } label: {
                         Label("文件", systemImage: "doc")
                     }
+                    Divider()
+                    Button { videoMode.toggle() } label: {
+                        Label(videoMode ? "退出生成视频" : "生成视频",
+                              systemImage: videoMode ? "checkmark.circle.fill" : "video")
+                    }
                 } label: {
                     Image(systemName: "plus.circle")
                         .font(.system(size: 26))
                         .padding(.bottom, 4)
                 }
-                TextField("发消息…", text: $input, axis: .vertical)
+                TextField(videoMode ? "描述你要的视频…" : "发消息…", text: $input, axis: .vertical)
                     .lineLimit(1...6)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
@@ -1114,7 +1302,7 @@ struct ChatView: View {
                     Button { send() } label: {
                         Image(systemName: "arrow.up.circle.fill").font(.system(size: 32))
                     }
-                    .disabled((input.trimmed.isEmpty && images.isEmpty && pendingAttachments.isEmpty) || loadingAttachments)
+                    .disabled(videoMode ? input.trimmed.isEmpty : ((input.trimmed.isEmpty && images.isEmpty && pendingAttachments.isEmpty) || loadingAttachments))
                 }
             }
             .padding(.horizontal, 10)
@@ -1181,6 +1369,17 @@ struct ChatView: View {
 
     private func send() {
         let text = input.trimmed
+        if videoMode {
+            guard !text.isEmpty else { return }
+            guard !settings.trimmedKey.isEmpty else { showSettings = true; return }
+            if settings.videoModel.trimmed.isEmpty {
+                attachError = "先去设置里填生视频模型（设置 → 生视频模型）"
+                showSettings = true
+                return
+            }
+            sendVideo(prompt: text)
+            return
+        }
         guard !text.isEmpty || !images.isEmpty || !pendingAttachments.isEmpty else { return }
         guard settings.isReady else { showSettings = true; return }
         guard let idx = store.index(of: conversationID) else { return }
@@ -1198,6 +1397,74 @@ struct ChatView: View {
         pendingAttachments = []
         attachError = nil
         generate()
+    }
+
+    private func sendVideo(prompt: String) {
+        guard streamTask == nil, let idx = store.index(of: conversationID) else { return }
+        errorText = nil
+        attachError = nil
+        let firstFrame = images.first
+        let userMsg = ChatMessage(role: "user", content: "🎬 生成视频：\(prompt)",
+                                  images: images.isEmpty ? nil : images)
+        store.conversations[idx].messages.append(userMsg)
+        if store.conversations[idx].title == "新对话" {
+            store.conversations[idx].title = String(prompt.prefix(20))
+        }
+        input = ""
+        images = []
+        pendingAttachments = []
+        let reply = ChatMessage(role: "assistant", content: "已提交，正在生成视频…一般要 1～5 分钟，别关 App。")
+        let replyID = reply.id
+        store.conversations[idx].messages.append(reply)
+        store.save()
+
+        let client = APIClient(baseURL: settings.baseURL, apiKey: settings.trimmedKey)
+        let model = settings.videoModel.trimmed
+        let size = videoSize
+        let seconds = videoSeconds
+
+        streamTask = Task {
+            do {
+                var job = try await client.createVideo(model: model, prompt: prompt, size: size,
+                                                       seconds: seconds, image: firstFrame)
+                let started = Date()
+                while true {
+                    try Task.checkCancellation()
+                    let st = job.status
+                    if job.url != nil || ["completed", "succeeded", "success", "done", "finished"].contains(st) {
+                        break
+                    }
+                    if ["failed", "error", "cancelled", "canceled"].contains(st) {
+                        throw APIError(message: "视频生成失败（状态：\(st)）。可能是模型名不对、余额不足，或者这个模型不支持这个尺寸/时长。")
+                    }
+                    let waited = Int(Date().timeIntervalSince(started))
+                    if waited > 900 {
+                        throw APIError(message: "等了 15 分钟还没好，任务可能卡住了。任务号 \(job.id)，稍后再试。")
+                    }
+                    let pct = job.progress.map { " \($0)%" } ?? ""
+                    updateMessage(replyID) { $0.content = "正在生成视频…\(pct) 已等 \(waited) 秒，别关 App。" }
+                    try await Task.sleep(nanoseconds: 5_000_000_000)
+                    guard !job.id.isEmpty else { throw APIError(message: "接口没返回任务号，没法查进度") }
+                    job = try await client.videoStatus(id: job.id)
+                }
+                updateMessage(replyID) { $0.content = "生成好了，正在下载…" }
+                let data = try await client.downloadVideo(job: job)
+                let name = try VideoFiles.save(data)
+                updateMessage(replyID) { m in
+                    m.videoFile = name
+                    m.content = "视频生成好了（\(data.count / 1024) KB）"
+                }
+            } catch is CancellationError {
+                updateMessage(replyID) { $0.content = "已停止等待。任务可能还在服务器上跑，但这边拿不到结果了。" }
+            } catch let e as URLError where e.code == .cancelled {
+                updateMessage(replyID) { $0.content = "已停止等待。" }
+            } catch {
+                errorText = friendlyError(error)
+                updateMessage(replyID) { $0.content = "视频没生成出来，看上面的错误提示。" }
+            }
+            store.save()
+            streamTask = nil
+        }
     }
 
     private func continueAction(for m: ChatMessage, last: UUID?) -> (() -> Void)? {
@@ -1252,7 +1519,7 @@ struct ChatView: View {
         if !settings.systemPrompt.trimmed.isEmpty {
             history.append(["role": "system", "content": settings.systemPrompt])
         }
-        for m in store.conversations[idx].messages where !(m.role == "assistant" && m.content.isEmpty) {
+        for m in store.conversations[idx].messages where !(m.role == "assistant" && m.content.isEmpty) && m.videoFile == nil {
             history.append(m.apiPayload)
         }
         if continueFrom != nil {
@@ -1321,6 +1588,9 @@ struct MessageRow: View {
         HStack(alignment: .top, spacing: 0) {
             if isUser { Spacer(minLength: 48) }
             VStack(alignment: isUser ? .trailing : .leading, spacing: 6) {
+                if let vf = message.videoFile {
+                    VideoBubble(fileName: vf)
+                }
                 if let atts = message.attachments, !atts.isEmpty {
                     ForEach(atts) { a in AttachmentChip(attachment: a) }
                 }
@@ -1522,7 +1792,22 @@ struct SettingsView: View {
                         }
                     }
                 } header: {
-                    Text("模型")
+                    Text("聊天模型")
+                }
+
+                Section {
+                    TextField("能生视频的模型名", text: $settings.videoModel)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    if !models.isEmpty {
+                        NavigationLink("从列表选（\(models.count) 个）") {
+                            ModelPickerView(models: models, selected: $settings.videoModel)
+                        }
+                    }
+                } header: {
+                    Text("生视频模型")
+                } footer: {
+                    Text("填这套 sk 里能生成视频的模型（名字一般带 sora、veo、kling、video）。聊天页点 + → 生成视频就能用。没有就留空。")
                 }
 
                 Section {
