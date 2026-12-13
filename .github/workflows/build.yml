@@ -34,10 +34,12 @@ jobs:
         run: |
           set -o pipefail
           xcodebuild -version
+          echo "--- SDKROOT / PLATFORM ---"
+          xcodebuild -project SKChat.xcodeproj -scheme SKChat -showBuildSettings 2>/dev/null | grep -E "^ *(SDKROOT|PLATFORM_NAME|SUPPORTED_PLATFORMS|TARGETED_DEVICE_FAMILY|IPHONEOS_DEPLOYMENT_TARGET) =" || true
           xcodebuild -project SKChat.xcodeproj -scheme SKChat -configuration Release \
-            -destination 'generic/platform=iOS' -derivedDataPath "$PWD/DerivedData" \
+            -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath "$PWD/DerivedData" \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
-            build 2>&1 | tee build.log | grep -E "error:|warning: .*App.swift|BUILD" || true
+            build 2>&1 | tee build.log | grep -E "error:|warning: .*App.swift|BUILD|SDKROOT|PLATFORM_NAME|TARGETED_DEVICE|IPHONEOS_DEPLOYMENT" || true
           APP="$PWD/DerivedData/Build/Products/Release-iphoneos/SKChat.app"
           echo "app: $APP"
           ls -la "$APP"
