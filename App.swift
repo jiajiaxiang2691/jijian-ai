@@ -1828,9 +1828,10 @@ struct ChatView: View {
         store.conversations[idx].messages.append(reply)
         store.save()
 
-        let ip = settings.imageProvider
-        let client = APIClient(baseURL: ip.baseURL, apiKey: settings.key(for: ip))
-        let chosen = (ip.imageModel ?? "").trimmed
+        var ip = settings.imageProvider
+        var client = APIClient(baseURL: ip.baseURL, apiKey: settings.key(for: ip))
+        let rawChosen = (ip.imageModel ?? "").trimmed
+        let chosen = ImageModelPicker.keywords.contains { rawChosen.lowercased().contains($0) } ? rawChosen : ""
 
         streamTask = Task {
             do {
@@ -1843,10 +1844,27 @@ struct ChatView: View {
                         settings.setImageModel(found, for: ip)
                         updateMessage(replyID) { $0.content = "识别到生图模型 \(found)，正在生成…一般要几十秒，别关 App。" }
                     } else {
-                        updateMessage(replyID) { $0.content = "没有可用的图片模型" }
-                        store.save()
-                        streamTask = nil
-                        return
+                        var foundAny = false
+                        for other in settings.providers where other.id != ip.id && !settings.key(for: other).trimmed.isEmpty {
+                            let c2 = APIClient(baseURL: other.baseURL, apiKey: settings.key(for: other))
+                            let list2 = (try? await c2.listModels()) ?? []
+                            if let found = ImageModelPicker.pick(from: list2) {
+                                ip = other
+                                client = c2
+                                model = found
+                                settings.imageProviderID = other.id
+                                settings.setImageModel(found, for: other)
+                                updateMessage(replyID) { $0.content = "在「\(other.name)」里识别到生图模型 \(found)，正在生成…一般要几十秒，别关 App。" }
+                                foundAny = true
+                                break
+                            }
+                        }
+                        if !foundAny {
+                            updateMessage(replyID) { $0.content = "没有可用的图片模型" }
+                            store.save()
+                            streamTask = nil
+                            return
+                        }
                     }
                 }
                 let data = try await client.generateImage(model: model, prompt: prompt, size: size)
@@ -1886,10 +1904,11 @@ struct ChatView: View {
         store.conversations[idx].messages.append(reply)
         store.save()
 
-        let vp = settings.videoProvider
-        let client = APIClient(baseURL: vp.baseURL,
+        var vp = settings.videoProvider
+        var client = APIClient(baseURL: vp.baseURL,
                                apiKey: settings.key(for: vp).trimmingCharacters(in: .whitespacesAndNewlines))
-        let chosen = (vp.videoModel ?? "").trimmed
+        let rawChosen = (vp.videoModel ?? "").trimmed
+        let chosen = VideoModelPicker.keywords.contains { rawChosen.lowercased().contains($0) } ? rawChosen : ""
         let chatModel = vp.model.trimmed
         let size = videoSize
         let seconds = videoSeconds
@@ -1905,10 +1924,27 @@ struct ChatView: View {
                         settings.setVideoModel(found, for: vp)
                         updateMessage(replyID) { $0.content = "识别到生视频模型 \(found)，正在生成…一般要 1～5 分钟，别关 App。" }
                     } else {
-                        updateMessage(replyID) { $0.content = "没有可用的视频模型" }
-                        store.save()
-                        streamTask = nil
-                        return
+                        var foundAny = false
+                        for other in settings.providers where other.id != vp.id && !settings.key(for: other).trimmed.isEmpty {
+                            let c2 = APIClient(baseURL: other.baseURL, apiKey: settings.key(for: other))
+                            let list2 = (try? await c2.listModels()) ?? []
+                            if let found = VideoModelPicker.pick(from: list2) {
+                                vp = other
+                                client = c2
+                                model = found
+                                settings.videoProviderID = other.id
+                                settings.setVideoModel(found, for: other)
+                                updateMessage(replyID) { $0.content = "在「\(other.name)」里识别到生视频模型 \(found)，正在生成…一般要 1～5 分钟，别关 App。" }
+                                foundAny = true
+                                break
+                            }
+                        }
+                        if !foundAny {
+                            updateMessage(replyID) { $0.content = "没有可用的视频模型" }
+                            store.save()
+                            streamTask = nil
+                            return
+                        }
                     }
                 }
                 var job = try await client.createVideo(model: model, prompt: prompt, size: size,

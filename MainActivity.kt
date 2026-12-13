@@ -1799,9 +1799,10 @@ val replyID = reply.id
 conv.messages.add(reply)
 store.touchConversations()
 
-val vp = store.videoProvider
-val client = APIClient(vp.baseURL, store.keyFor(vp).trimmed())
-val chosen = (vp.videoModel?: "").trimmed()
+var vp = store.videoProvider
+var client = APIClient(vp.baseURL, store.keyFor(vp).trimmed())
+val rawChosen = (vp.videoModel?: "").trimmed()
+val chosen = if (VideoModelPicker.keywords.any { rawChosen.lowercase().contains(it) }) rawChosen else ""
 val size = videoSize
 val seconds = videoSeconds
 
@@ -1824,10 +1825,34 @@ updateMessage(replyID) {
 it.content = "识别到生视频模型 $found，正在生成…一般要 1～5 分钟，别关 App。"
 }
 } else {
+var foundAny = false
+for (other in store.providers) {
+if (other.id == vp.id || store.keyFor(other).trimmed().isEmpty()) continue
+val c2 = APIClient(other.baseURL, store.keyFor(other).trimmed())
+val list2 = try { c2.listModels() } catch (e: Exception) {
+if (e is CancellationException) throw e
+emptyList()
+}
+val found2 = VideoModelPicker.pick(list2)
+if (found2 != null) {
+vp = other
+client = c2
+model = found2
+store.setVideoProvider(other.id)
+store.setVideoModel(found2, other)
+updateMessage(replyID) {
+it.content = "在「${other.name}」里识别到生视频模型 $found2，正在生成…一般要 1～5 分钟，别关 App。"
+}
+foundAny = true
+break
+}
+}
+if (!foundAny) {
 updateMessage(replyID) { it.content = "没有可用的视频模型"}
 store.touchConversations()
 streamJob = null
 return@launch
+}
 }
 }
 var job = client.createVideo(model, prompt, size, seconds, firstFrame)
@@ -1904,9 +1929,10 @@ val replyID = reply.id
 conv.messages.add(reply)
 store.touchConversations()
 
-val ip = store.imageProvider
-val client = APIClient(ip.baseURL, store.keyFor(ip).trimmed())
-val chosen = (ip.imageModel ?: "").trimmed()
+var ip = store.imageProvider
+var client = APIClient(ip.baseURL, store.keyFor(ip).trimmed())
+val rawChosen = (ip.imageModel ?: "").trimmed()
+val chosen = if (ImageModelPicker.keywords.any { rawChosen.lowercase().contains(it) }) rawChosen else ""
 
 streamJob = scope.launch {
 try {
@@ -1927,10 +1953,34 @@ updateMessage(replyID) {
 it.content = "识别到生图模型 $found，正在生成…一般要几十秒，别关 App。"
 }
 } else {
+var foundAny = false
+for (other in store.providers) {
+if (other.id == ip.id || store.keyFor(other).trimmed().isEmpty()) continue
+val c2 = APIClient(other.baseURL, store.keyFor(other).trimmed())
+val list2 = try { c2.listModels() } catch (e: Exception) {
+if (e is CancellationException) throw e
+emptyList()
+}
+val found2 = ImageModelPicker.pick(list2)
+if (found2 != null) {
+ip = other
+client = c2
+model = found2
+store.setImageProvider(other.id)
+store.setImageModel(found2, other)
+updateMessage(replyID) {
+it.content = "在「${other.name}」里识别到生图模型 $found2，正在生成…一般要几十秒，别关 App。"
+}
+foundAny = true
+break
+}
+}
+if (!foundAny) {
 updateMessage(replyID) { it.content = "没有可用的图片模型" }
 store.touchConversations()
 streamJob = null
 return@launch
+}
 }
 }
 val data = client.generateImage(model, prompt, size)
@@ -3008,7 +3058,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 TextButton(onClick = { showHelp = true }) { Text("📖 说明") }
                 Row(Modifier.fillMaxWidth()) {
                     Text("版本", modifier = Modifier.weight(1f))
-                    Text("1.6.27", color = Color.Gray)
+                    Text("1.6.28", color = Color.Gray)
                 }
             }
             Spacer(Modifier.height(24.dp))
