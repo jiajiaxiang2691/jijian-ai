@@ -1285,7 +1285,6 @@ struct ChatView: View {
     @State private var showSettings = false
     @State private var lastUsage: (prompt: Int, completion: Int)?
     @State private var lastFinish: String?
-    @State private var videoMode = false
     @State private var videoSize = "720x1280"
     @State private var videoSeconds = 10
     @FocusState private var inputFocused: Bool
@@ -1457,40 +1456,6 @@ struct ChatView: View {
                     .padding(.horizontal, 8)
                 }
             }
-            if videoMode {
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack {
-                        Label("生成视频", systemImage: "video.fill")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundColor(.accentColor)
-                        Spacer()
-                        Button { videoMode = false } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 20))
-                                .foregroundColor(.secondary)
-                        }
-                    }
-                    Picker("比例", selection: $videoSize) {
-                        Text("竖屏 9:16").tag("720x1280")
-                        Text("横屏 16:9").tag("1280x720")
-                        Text("方形 1:1").tag("1024x1024")
-                    }
-                    .pickerStyle(.segmented)
-                    Picker("时长", selection: $videoSeconds) {
-                        Text("5 秒").tag(5)
-                        Text("10 秒").tag(10)
-                        Text("15 秒").tag(15)
-                    }
-                    .pickerStyle(.segmented)
-                    Text(settings.videoModel.trimmed.isEmpty
-                         ? "没指定生视频模型，发送时会自动识别这套 sk 里能生视频的模型"
-                         : "模型：\(settings.videoModel)\(images.isEmpty ? "" : " · 已附图，将作首帧")")
-                        .font(.caption).foregroundColor(.secondary)
-                }
-                .padding(14)
-                .glassSurface(cornerRadius: 20)
-                .padding(.horizontal, 10)
-            }
             HStack(alignment: .bottom, spacing: 8) {
                 Menu {
                     Button { showPhotoPicker = true } label: {
@@ -1499,11 +1464,6 @@ struct ChatView: View {
                     Button { showFileImporter = true } label: {
                         Label("文件", systemImage: "doc")
                     }
-                    Divider()
-                    Button { videoMode.toggle() } label: {
-                        Label(videoMode ? "退出生成视频" : "生成视频",
-                              systemImage: videoMode ? "checkmark.circle.fill" : "video")
-                    }
                 } label: {
                     Image(systemName: "plus")
                         .font(.system(size: 17, weight: .semibold))
@@ -1511,7 +1471,7 @@ struct ChatView: View {
                         .glassSurface(cornerRadius: 19)
                 }
                 .padding(.bottom, 2)
-                TextField(videoMode ? "描述你要的视频…" : "发消息…", text: $input, axis: .vertical)
+                TextField("发消息…", text: $input, axis: .vertical)
                     .focused($inputFocused)
                     .lineLimit(1...6)
                     .padding(.horizontal, 14)
@@ -1535,7 +1495,7 @@ struct ChatView: View {
                     .glassProminentButton()
                     .clipShape(Circle())
                     .padding(.bottom, 2)
-                    .disabled(videoMode ? input.trimmed.isEmpty : ((input.trimmed.isEmpty && images.isEmpty && pendingAttachments.isEmpty) || loadingAttachments))
+                    .disabled((input.trimmed.isEmpty && images.isEmpty && pendingAttachments.isEmpty) || loadingAttachments)
                 }
             }
             .padding(.horizontal, 10)
@@ -1600,12 +1560,36 @@ struct ChatView: View {
         loadingAttachments = false
     }
 
+    /// 文字里说了要生成视频，就直接按这段文字当提示词生视频，不用单独入口
+    private func videoPrompt(from text: String) -> String? {
+        let t = text.trimmed
+        guard !t.isEmpty else { return nil }
+        let patterns = [#"(生成|生|做|制作|拍|来|搞)(一个|一段|个|段|条)?[^，。,.]{0,6}视频"#,
+                        #"视频(生成|制作)"#,
+                        #"(?i)(generate|make|create)\s+(a\s+)?video"#]
+        for pat in patterns {
+            if let r = t.range(of: pat, options: .regularExpression) {
+                var prompt = String(t[r.upperBound...])
+                    .trimmingCharacters(in: CharacterSet(charactersIn: " ：:，,。"))
+                if prompt.count < 4 { prompt = t }
+                return prompt
+            }
+        }
+        return nil
+    }
+
     private func send() {
         let text = input.trimmed
-        if videoMode {
-            guard !text.isEmpty else { return }
+        if let prompt = videoPrompt(from: text) {
             guard !settings.trimmedKey.isEmpty else { showSettings = true; return }
-            sendVideo(prompt: text)
+            if text.contains("横屏") { videoSize = "1280x720" }
+            else if text.contains("方形") || text.contains("正方形") { videoSize = "1024x1024" }
+            else if text.contains("竖屏") { videoSize = "720x1280" }
+            if let m = text.range(of: #"(\d{1,2})\s*秒"#, options: .regularExpression),
+               let n = Int(text[m].filter { $0.isNumber }), (3...30).contains(n) {
+                videoSeconds = n
+            }
+            sendVideo(prompt: prompt)
             return
         }
         guard !text.isEmpty || !images.isEmpty || !pendingAttachments.isEmpty else { return }
