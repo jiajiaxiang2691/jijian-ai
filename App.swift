@@ -647,6 +647,13 @@ final class ChatStore: ObservableObject {
         return c
     }
 
+    func rename(_ id: UUID, to title: String) {
+        let t = title.trimmed
+        guard !t.isEmpty, let i = conversations.firstIndex(where: { $0.id == id }) else { return }
+        conversations[i].title = t
+        save()
+    }
+
     func delete(at offsets: IndexSet) {
         conversations.remove(atOffsets: offsets)
         save()
@@ -1058,6 +1065,8 @@ struct ContentView: View {
     @EnvironmentObject var settings: AppSettings
     @State private var path: [UUID] = []
     @State private var showSettings = false
+    @State private var renaming: Conversation?
+    @State private var renameText = ""
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -1072,6 +1081,22 @@ struct ContentView: View {
                                 .lineLimit(1)
                         }
                         .padding(.vertical, 2)
+                    }
+                    .swipeActions(edge: .leading) {
+                        Button { renaming = c; renameText = c.title } label: {
+                            Label("改名", systemImage: "pencil")
+                        }
+                        .tint(.orange)
+                    }
+                    .contextMenu {
+                        Button { renaming = c; renameText = c.title } label: {
+                            Label("修改名称", systemImage: "pencil")
+                        }
+                        Button(role: .destructive) {
+                            if let i = store.conversations.firstIndex(where: { $0.id == c.id }) {
+                                store.delete(at: IndexSet(integer: i))
+                            }
+                        } label: { Label("删除", systemImage: "trash") }
                     }
                 }
                 .onDelete { store.delete(at: $0) }
@@ -1107,6 +1132,15 @@ struct ContentView: View {
             }
             .onAppear {
                 if !settings.isReady { showSettings = true }
+            }
+            .alert("修改名称", isPresented: Binding(get: { renaming != nil },
+                                                  set: { if !$0 { renaming = nil } })) {
+                TextField("对话名称", text: $renameText)
+                Button("取消", role: .cancel) { renaming = nil }
+                Button("保存") {
+                    if let c = renaming { store.rename(c.id, to: renameText) }
+                    renaming = nil
+                }
             }
         }
     }

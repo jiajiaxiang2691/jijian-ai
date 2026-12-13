@@ -17,8 +17,8 @@ targets:
       path: Sources/Info.plist
       properties:
         CFBundleDisplayName: 极简AI
-        CFBundleShortVersionString: "1.4.1"
-        CFBundleVersion: "6"
+        CFBundleShortVersionString: "1.4.2"
+        CFBundleVersion: "7"
         UILaunchScreen: {}
         UIApplicationSupportsIndirectInputEvents: true
         UISupportedInterfaceOrientations:
@@ -32,6 +32,9 @@ targets:
           NSAllowsArbitraryLoads: true
         ITSAppUsesNonExemptEncryption: false
         NSPhotoLibraryAddUsageDescription: 把生成的视频保存到相册
+        CFBundleDevelopmentRegion: zh-Hans
+        CFBundleLocalizations:
+          - zh-Hans
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.jiajiaxiang.skchat
