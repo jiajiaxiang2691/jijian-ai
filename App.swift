@@ -1140,6 +1140,7 @@ struct ChatView: View {
     @State private var videoMode = false
     @State private var videoSize = "720x1280"
     @State private var videoSeconds = 10
+    @FocusState private var inputFocused: Bool
 
     private var conversation: Conversation? {
         store.conversations.first { $0.id == conversationID }
@@ -1193,9 +1194,16 @@ struct ChatView: View {
                     withAnimation { proxy.scrollTo("bottom", anchor: .bottom) }
                 }
                 .onAppear { proxy.scrollTo("bottom", anchor: .bottom) }
+                .onChange(of: inputFocused) { focused in
+                    if focused {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                            withAnimation { proxy.scrollTo("bottom", anchor: .bottom) }
+                        }
+                    }
+                }
             }
-            inputBar
         }
+        .safeAreaInset(edge: .bottom, spacing: 0) { inputBar }
         .background { AppBackdrop() }
         .navigationTitle(conversation?.title ?? "对话")
         .navigationBarTitleDisplayMode(.inline)
@@ -1349,6 +1357,7 @@ struct ChatView: View {
                 }
                 .padding(.bottom, 2)
                 TextField(videoMode ? "描述你要的视频…" : "发消息…", text: $input, axis: .vertical)
+                    .focused($inputFocused)
                     .lineLimit(1...6)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)
