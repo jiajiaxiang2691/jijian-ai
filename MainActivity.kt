@@ -800,8 +800,14 @@ class APIClient(val baseURL: String, val apiKey: String) {
             if (e.status == 400 || e.status == 404 || e.status == 405 || e.status == 422) {
                 body.remove("response_format")
                 body.remove("size")
-                jsonRequest("/images/generations", "POST", body)
-            } else throw e
+                try {
+                    jsonRequest("/images/generations", "POST", body)
+                } catch (e2: Exception) {
+                    return imageViaChat(model, prompt, size)
+                }
+            } else {
+                return imageViaChat(model, prompt, size)
+            }
         }
         val first = obj.optJSONArray("data")?.optJSONObject(0)
         if (first != null) {
@@ -817,6 +823,29 @@ class APIClient(val baseURL: String, val apiKey: String) {
             }
         }
         throw APIError("接口没返回图片，可能是这个模型不能生图，或者余额不足")
+    }
+
+    suspend fun imageViaChat(model: String, prompt: String, size: String): ByteArray {
+        val body = JSONObject().put("model", model).put(
+            "messages", JSONArray().put(
+                JSONObject().put("role", "user")
+                    .put("content", "请生成一张图片：$prompt\n规格：$size。请直接输出图片，不要只回复文字描述。")
+            )
+        )
+        val obj = jsonRequest("/chat/completions", "POST", body)
+        val text = obj.optJSONArray("choices")?.optJSONObject(0)
+            ?.optJSONObject("message")?.optString("content") ?: ""
+        val b64m = Regex("data:image/[^;]+;base64,([A-Za-z0-9+/=]+)").find(text)
+        if (b64m != null) {
+            val data = Base64.decode(b64m.groupValues[1], Base64.DEFAULT)
+            if (data.size > 1000) return data
+        }
+        val urlm = Regex("https?://[^\\s)\\]]+\\.(png|jpg|jpeg|webp)[^\\s)\\]]*").find(text)
+        if (urlm != null) {
+            val data = withContext(Dispatchers.IO) { URL(urlm.value).readBytes() }
+            if (data.size > 1000) return data
+        }
+        throw APIError("这家接口没给你的账号开生图权限（模型列表里有，但分组没开通）。去中转站后台看看能不能开生图分组，或者换一家有生图权限的 sk。")
     }
 
     suspend fun createVideo(
@@ -3058,7 +3087,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 TextButton(onClick = { showHelp = true }) { Text("📖 说明") }
                 Row(Modifier.fillMaxWidth()) {
                     Text("版本", modifier = Modifier.weight(1f))
-                    Text("1.6.29", color = Color.Gray)
+                    Text("1.6.30", color = Color.Gray)
                 }
             }
             Spacer(Modifier.height(24.dp))

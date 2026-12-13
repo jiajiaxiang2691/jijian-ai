@@ -624,6 +624,9 @@ extension APIClient {
             body.removeValue(forKey: "response_format")
             body.removeValue(forKey: "size")
             obj = try await jsonRequest("/images/generations", method: "POST", body: body)
+        } catch {
+            // 有些中转站生图接口没开分组权限，但聊天接口能出图，换聊天接口再试
+            return try await imageViaChat(model: model, prompt: prompt, size: size)
         }
         if let arr = obj["data"] as? [[String: Any]], let first = arr.first {
             if let b64 = first["b64_json"] as? String,
@@ -647,6 +650,27 @@ extension APIClient {
             if data.count > 1000 { return data }
         }
         throw APIError(message: "接口没返回图片，可能是这个模型不能生图，或者余额不足")
+    }
+
+    func imageViaChat(model: String, prompt: String, size: String) async throws -> Data {
+        let obj = try await jsonRequest("/chat/completions", method: "POST",
+            body: ["model": model,
+                   "messages": [["role": "user",
+                                 "content": "请生成一张图片：\(prompt)\n规格：\(size)。请直接输出图片，不要只回复文字描述。"]]])
+        let text = Self.chatText(obj)
+        if let m = text.range(of: #"data:image/[^;]+;base64,([A-Za-z0-9+/=]+)"#, options: .regularExpression) {
+            let b64 = String(text[m]).components(separatedBy: ",").last ?? ""
+            if let data = Data(base64Encoded: b64), data.count > 1000 { return data }
+        }
+        if let m = text.range(of: #"https?://[^\s)\]]+\.(png|jpg|jpeg|webp)[^\s)\]]*"#, options: .regularExpression),
+           let url = URL(string: String(text[m])) {
+            let (data, _) = try await URLSession.shared.data(from: url)
+            if data.count > 1000 { return data }
+        }
+        if text.lowercased().contains("not enabled") || text.contains("没开") || text.contains("未开通") {
+            throw APIError(message: "这家接口没给你的账号开生图权限（模型列表里有，但分组没开通）。去中转站后台看看能不能开生图分组，或者换一家有生图权限的 sk。")
+        }
+        throw APIError(message: "这家接口没给你的账号开生图权限（模型列表里有，但分组没开通）。去中转站后台看看能不能开生图分组，或者换一家有生图权限的 sk。")
     }
 
     func createVideo(model: String, prompt: String, size: String, seconds: Int, image: Data?) async throws -> VideoJob {
