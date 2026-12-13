@@ -206,6 +206,7 @@ struct Provider: Identifiable, Codable, Equatable {
     var model: String = ""
     var models: [String] = []
     var videoModel: String? = nil
+    var imageModel: String? = nil
 }
 
 final class AppSettings: ObservableObject {
@@ -220,6 +221,8 @@ final class AppSettings: ObservableObject {
     @Published var reasoningEffort: String { didSet { d.set(reasoningEffort, forKey: "reasoningEffort") } }
     /// 生视频单独用哪套服务商（nil = 跟着当前聊天这套）
     @Published var videoProviderID: UUID? { didSet { d.set(videoProviderID?.uuidString, forKey: "videoProvider") } }
+    /// 生图单独用哪套服务商（nil = 跟着当前聊天这套）
+    @Published var imageProviderID: UUID? { didSet { d.set(imageProviderID?.uuidString, forKey: "imageProvider") } }
 
     init() {
         systemPrompt = d.string(forKey: "systemPrompt") ?? ""
@@ -227,6 +230,7 @@ final class AppSettings: ObservableObject {
         temperature = (d.object(forKey: "temperature") as? Double) ?? 0.7
         reasoningEffort = d.string(forKey: "reasoningEffort") ?? "auto"
         videoProviderID = d.string(forKey: "videoProvider").flatMap(UUID.init(uuidString:))
+        imageProviderID = d.string(forKey: "imageProvider").flatMap(UUID.init(uuidString:))
         if let data = d.data(forKey: "providers"),
            let list = try? JSONDecoder().decode([Provider].self, from: data), !list.isEmpty {
             providers = list
@@ -313,6 +317,13 @@ final class AppSettings: ObservableObject {
     func setVideoModel(_ v: String, for p: Provider) {
         guard let i = providers.firstIndex(where: { $0.id == p.id }) else { return }
         providers[i].videoModel = v
+    }
+    var imageProvider: Provider {
+        providers.first { $0.id == imageProviderID } ?? active
+    }
+    func setImageModel(_ v: String, for p: Provider) {
+        guard let i = providers.firstIndex(where: { $0.id == p.id }) else { return }
+        providers[i].imageModel = v
     }
 
     var trimmedKey: String { apiKey.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -532,6 +543,26 @@ struct APIClient {
 
 // MARK: - Video generation
 
+enum ImageModelPicker {
+    static let keywords = ["gpt-image", "seedream", "dall-e", "flux", "imagen",
+                           "stable-diffusion", "sdxl", "midjourney", "ideogram",
+                           "recraft", "kolors", "cogview", "image"]
+    /// 挑版本最高的生图模型（如 gpt-image-2.6-sunburst 优先于 gpt-image-1）
+    static func pick(from models: [String]) -> String? {
+        for kw in keywords {
+            let cands = models.filter { $0.lowercased().contains(kw) }
+            if !cands.isEmpty {
+                return cands.max { versionKey($0) < versionKey($1) }
+            }
+        }
+        return nil
+    }
+    static func versionKey(_ name: String) -> [Double] {
+        name.split(whereSeparator: { !$0.isNumber && $0 != "." })
+            .compactMap { Double($0) }
+    }
+}
+
 enum VideoModelPicker {
     static let keywords = ["sora", "veo", "kling", "runway", "pika", "luma", "hailuo",
                            "minimax-video", "wan2", "wanx", "cogvideo", "hunyuanvideo",
@@ -580,6 +611,42 @@ extension APIClient {
         let status = ((inner["status"] as? String) ?? (obj["status"] as? String) ?? "").lowercased()
         let progress = (inner["progress"] as? Int) ?? (obj["progress"] as? Int)
         return VideoJob(id: id, status: status, progress: progress, url: url)
+    }
+
+    func generateImage(model: String, prompt: String, size: String) async throws -> Data {
+        var body: [String: Any] = ["model": model, "prompt": prompt, "n": 1]
+        if !size.isEmpty { body["size"] = size }
+        body["response_format"] = "b64_json"
+        var obj: [String: Any]
+        do {
+            obj = try await jsonRequest("/images/generations", method: "POST", body: body)
+        } catch let e as APIError where e.status == 400 || e.status == 404 || e.status == 405 || e.status == 422 {
+            body.removeValue(forKey: "response_format")
+            body.removeValue(forKey: "size")
+            obj = try await jsonRequest("/images/generations", method: "POST", body: body)
+        }
+        if let arr = obj["data"] as? [[String: Any]], let first = arr.first {
+            if let b64 = first["b64_json"] as? String,
+               let data = Data(base64Encoded: b64), data.count > 1000 {
+                return data
+            }
+            if let urlStr = first["url"] as? String, let url = URL(string: urlStr) {
+                let (data, _) = try await URLSession.shared.data(from: url)
+                if data.count > 1000 { return data }
+            }
+        }
+        // 有些中转站把图片放在聊天式回复里
+        let text = Self.chatText(obj)
+        if let m = text.range(of: #"data:image/[^;]+;base64,([A-Za-z0-9+/=]+)"#, options: .regularExpression) {
+            let b64 = String(text[m]).components(separatedBy: ",").last ?? ""
+            if let data = Data(base64Encoded: b64), data.count > 1000 { return data }
+        }
+        if let m = text.range(of: #"https?://[^\s)\]]+\.(png|jpg|jpeg|webp)[^\s)\]]*"#, options: .regularExpression),
+           let url = URL(string: String(text[m])) {
+            let (data, _) = try await URLSession.shared.data(from: url)
+            if data.count > 1000 { return data }
+        }
+        throw APIError(message: "接口没返回图片，可能是这个模型不能生图，或者余额不足")
     }
 
     func createVideo(model: String, prompt: String, size: String, seconds: Int, image: Data?) async throws -> VideoJob {
@@ -1683,6 +1750,25 @@ struct ChatView: View {
         return nil
     }
 
+    /// 文字里说了要生成图片，就直接按这段文字当提示词生图
+    private func imagePrompt(from text: String) -> String? {
+        let t = text.trimmed
+        guard !t.isEmpty else { return nil }
+        let patterns = [#"(生成|生|做|制作|画|来|搞)(一|一个|一张|幅|个|张)?[^，。,.]{0,6}(图片|图|照片|插画|海报|头像|壁纸|表情包)"#,
+                        #"画(一|一个|一只|一张|幅)"#,
+                        #"(生成|生|做|来)(一个|一只|一头|一条|一匹)"#,
+                        #"(?i)(generate|make|create|draw)\s+(an?\s+)?(image|picture|photo)"#]
+        for pat in patterns {
+            if let r = t.range(of: pat, options: .regularExpression) {
+                var prompt = String(t[r.upperBound...])
+                    .trimmingCharacters(in: CharacterSet(charactersIn: " ：:，,。"))
+                if prompt.count < 2 { prompt = t }
+                return prompt
+            }
+        }
+        return nil
+    }
+
     private func send() {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         let text = input.trimmed
@@ -1696,6 +1782,13 @@ struct ChatView: View {
                 videoSeconds = n
             }
             sendVideo(prompt: prompt)
+            return
+        }
+        if let prompt = imagePrompt(from: text) {
+            guard !settings.key(for: settings.imageProvider).trimmed.isEmpty else { showSettings = true; return }
+            let size = text.contains("横屏") || text.contains("横版") ? "1536x1024"
+                : (text.contains("竖屏") || text.contains("竖版") ? "1024x1536" : "1024x1024")
+            sendImage(prompt: prompt, size: size)
             return
         }
         guard !text.isEmpty || !images.isEmpty || !pendingAttachments.isEmpty else { return }
@@ -1715,6 +1808,63 @@ struct ChatView: View {
         pendingAttachments = []
         attachError = nil
         generate()
+    }
+
+    private func sendImage(prompt: String, size: String) {
+        guard streamTask == nil, let idx = store.index(of: conversationID) else { return }
+        errorText = nil
+        attachError = nil
+        let userMsg = ChatMessage(role: "user", content: "🎨 生成图片：\(prompt)",
+                                  images: images.isEmpty ? nil : images)
+        store.conversations[idx].messages.append(userMsg)
+        if store.conversations[idx].title == "新对话" {
+            store.conversations[idx].title = String(prompt.prefix(20))
+        }
+        input = ""
+        images = []
+        pendingAttachments = []
+        let reply = ChatMessage(role: "assistant", content: "正在生成图片…一般要几十秒，别关 App。")
+        let replyID = reply.id
+        store.conversations[idx].messages.append(reply)
+        store.save()
+
+        let ip = settings.imageProvider
+        let client = APIClient(baseURL: ip.baseURL, apiKey: settings.key(for: ip))
+        let chosen = (ip.imageModel ?? "").trimmed
+
+        streamTask = Task {
+            do {
+                var model = chosen
+                if model.isEmpty {
+                    updateMessage(replyID) { $0.content = "正在自动识别「\(ip.name)」这套 sk 里能生图的模型…" }
+                    let list = (try? await client.listModels()) ?? []
+                    if let found = ImageModelPicker.pick(from: list) {
+                        model = found
+                        settings.setImageModel(found, for: ip)
+                        updateMessage(replyID) { $0.content = "识别到生图模型 \(found)，正在生成…一般要几十秒，别关 App。" }
+                    } else {
+                        updateMessage(replyID) { $0.content = "没有可用的图片模型" }
+                        store.save()
+                        streamTask = nil
+                        return
+                    }
+                }
+                let data = try await client.generateImage(model: model, prompt: prompt, size: size)
+                updateMessage(replyID) { m in
+                    m.images = [data]
+                    m.content = "图片生成好了，长按图片可以保存到相册。"
+                }
+            } catch is CancellationError {
+                updateMessage(replyID) { $0.content = "已停止等待。" }
+            } catch let e as URLError where e.code == .cancelled {
+                updateMessage(replyID) { $0.content = "已停止等待。" }
+            } catch {
+                errorText = friendlyError(error)
+                updateMessage(replyID) { $0.content = "图片没生成出来，看上面的错误提示。" }
+            }
+            store.save()
+            streamTask = nil
+        }
     }
 
     private func sendVideo(prompt: String) {
@@ -2221,6 +2371,15 @@ struct MessageRow: View, Equatable {
                                 .scaledToFit()
                                 .frame(maxWidth: 220, maxHeight: 220)
                                 .clipShape(RoundedRectangle(cornerRadius: 20))
+                                .contextMenu {
+                                    Button {
+                                        UIImageWriteToSavedPhotosAlbum(ui, nil, nil, nil)
+                                    } label: { Label("保存到相册", systemImage: "square.and.arrow.down") }
+                                    ShareLink(item: Image(uiImage: ui),
+                                              preview: SharePreview("图片", image: Image(uiImage: ui))) {
+                                        Label("分享", systemImage: "square.and.arrow.up")
+                                    }
+                                }
                         }
                     }
                 }
@@ -2469,6 +2628,14 @@ struct SettingsView: View {
         Binding(get: { settings.videoProviderID },
                 set: { settings.videoProviderID = $0; models = settings.videoProvider.models })
     }
+    private var imageProviderBinding: Binding<UUID?> {
+        Binding(get: { settings.imageProviderID },
+                set: { settings.imageProviderID = $0 })
+    }
+    private var imageModelBinding: Binding<String> {
+        Binding(get: { settings.imageProvider.imageModel ?? "" },
+                set: { settings.setImageModel($0, for: settings.imageProvider) })
+    }
     private var videoModelBinding: Binding<String> {
         Binding(get: { settings.videoProvider.videoModel ?? "" },
                 set: { settings.setVideoModel($0, for: settings.videoProvider) })
@@ -2564,6 +2731,19 @@ struct SettingsView: View {
                     }
                 } header: {
                     Text("生视频") }
+
+                Section {
+                    Picker("图片服务商", selection: imageProviderBinding) {
+                        Text("跟当前聊天同一套").tag(UUID?.none)
+                        ForEach(settings.providers) { p in
+                            Text(p.name).tag(UUID?.some(p.id))
+                        }
+                    }
+                    TextField("能生图的模型名", text: imageModelBinding)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                } header: {
+                    Text("生图片") }
 
                 Section {
                     Button {

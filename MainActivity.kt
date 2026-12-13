@@ -158,7 +158,7 @@ val id: String = UUID.randomUUID().toString(),
 val role: String,
 var content: String,
 var reasoning: String? = null,
-val images: List<String>? = null, // base64 jpeg
+var images: List<String>? = null, // base64 jpeg
 val attachments: List<Attachment>? = null,
 var videoFile: String? = null,
 val date: Long = System.currentTimeMillis()
@@ -207,7 +207,8 @@ var name: String,
 var baseURL: String,
 var model: String = "",
 var models: List<String> = emptyList(),
-var videoModel: String? = null
+var videoModel: String? = null,
+var imageModel: String? = null
 )
 
 val PRESETS = listOf(
@@ -231,6 +232,7 @@ var conversations by mutableStateOf<List<Conversation>>(emptyList())
 var providers by mutableStateOf<List<Provider>>(emptyList())
 var activeID by mutableStateOf<String?>(null)
 var videoProviderID by mutableStateOf<String?>(null)
+var imageProviderID by mutableStateOf<String?>(null)
 var systemPrompt by mutableStateOf("")
 var reasoningEffort by mutableStateOf("auto")
 
@@ -238,6 +240,7 @@ init {
 systemPrompt = prefs.getString("systemPrompt", "")?: ""
 reasoningEffort = prefs.getString("reasoningEffort", "auto")?: "auto"
 videoProviderID = prefs.getString("videoProvider", null)
+imageProviderID = prefs.getString("imageProvider", null)
 activeID = prefs.getString("activeProvider", null)
 val savedProviders = prefs.getString("providers", null)
 val list = if (savedProviders!= null) parseProviders(savedProviders) else emptyList()
@@ -259,6 +262,9 @@ get() = providers.firstOrNull { it.id == activeID}?: providers.first()
 val videoProvider: Provider
 get() = providers.firstOrNull { it.id == videoProviderID}?: active
 
+val imageProvider: Provider
+get() = providers.firstOrNull { it.id == imageProviderID}?: active
+
 fun keyFor(p: Provider): String = prefs.getString("key-${p.id}", "")?: ""
 fun setKey(v: String, p: Provider) {
 prefs.edit().putString("key-${p.id}", v).apply()
@@ -277,12 +283,17 @@ videoProviderID = id
 prefs.edit().putString("videoProvider", id).apply()
 }
 
-fun setSystemPrompt(v: String) {
+fun setImageProvider(id: String?) {
+imageProviderID = id
+prefs.edit().putString("imageProvider", id).apply()
+}
+
+fun updateSystemPrompt(v: String) {
 systemPrompt = v
 prefs.edit().putString("systemPrompt", v).apply()
 }
 
-fun setReasoningEffort(v: String) {
+fun updateReasoningEffort(v: String) {
 reasoningEffort = v
 prefs.edit().putString("reasoningEffort", v).apply()
 }
@@ -294,6 +305,7 @@ arr.put(
 JSONObject().put("id", p.id).put("name", p.name).put("baseURL", p.baseURL)
 .put("model", p.model).put("models", JSONArray(p.models))
 .put("videoModel", p.videoModel?: JSONObject.NULL)
+.put("imageModel", p.imageModel?: JSONObject.NULL)
 )
 }
 prefs.edit().putString("providers", arr.toString()).apply()
@@ -311,7 +323,8 @@ baseURL = o.optString("baseURL", "https://api.openai.com/v1"),
 model = o.optString("model", ""),
 models = if (modelsArr == null) emptyList()
 else (0 until modelsArr.length()).map { modelsArr.optString(it)},
-videoModel = if (o.isNull("videoModel")) null else o.optString("videoModel").ifEmpty { null}
+videoModel = if (o.isNull("videoModel")) null else o.optString("videoModel").ifEmpty { null},
+imageModel = if (o.isNull("imageModel")) null else o.optString("imageModel").ifEmpty { null}
 )
 }
 } catch (e: Exception) {
@@ -347,6 +360,7 @@ setKey("", p)
 providers = providers.filter { it.id!= p.id}
 if (activeID == p.id) setActive(providers.first().id)
 if (videoProviderID == p.id) setVideoProvider(null)
+if (imageProviderID == p.id) setImageProvider(null)
 persistProviders()
 }
 
@@ -357,6 +371,11 @@ persistProviders()
 
 fun setVideoModel(v: String, p: Provider) {
 providers = providers.map { if (it.id == p.id) it.copy(videoModel = v) else it}
+persistProviders()
+}
+
+fun setImageModel(v: String, p: Provider) {
+providers = providers.map { if (it.id == p.id) it.copy(imageModel = v) else it}
 persistProviders()
 }
 
@@ -771,6 +790,35 @@ class APIClient(val baseURL: String, val apiKey: String) {
         return VideoJob(id = id, status = status, progress = progress, url = url)
     }
 
+    suspend fun generateImage(model: String, prompt: String, size: String): ByteArray {
+        val body = JSONObject().put("model", model).put("prompt", prompt).put("n", 1)
+        if (size.isNotEmpty()) body.put("size", size)
+        body.put("response_format", "b64_json")
+        val obj = try {
+            jsonRequest("/images/generations", "POST", body)
+        } catch (e: APIError) {
+            if (e.status == 400 || e.status == 404 || e.status == 405 || e.status == 422) {
+                body.remove("response_format")
+                body.remove("size")
+                jsonRequest("/images/generations", "POST", body)
+            } else throw e
+        }
+        val first = obj.optJSONArray("data")?.optJSONObject(0)
+        if (first != null) {
+            val b64 = first.optString("b64_json")
+            if (b64.isNotEmpty()) {
+                val data = Base64.decode(b64, Base64.DEFAULT)
+                if (data.size > 1000) return data
+            }
+            val url = first.optString("url")
+            if (url.startsWith("http")) {
+                val data = withContext(Dispatchers.IO) { URL(url).readBytes() }
+                if (data.size > 1000) return data
+            }
+        }
+        throw APIError("接口没返回图片，可能是这个模型不能生图，或者余额不足")
+    }
+
     suspend fun createVideo(
         model: String, prompt: String, size: String, seconds: Int, imageBase64: String?
     ): VideoJob {
@@ -845,6 +893,27 @@ class APIClient(val baseURL: String, val apiKey: String) {
 }
 
 data class VideoJob(val id: String, val status: String, val progress: Int? = null, val url: String? = null)
+
+object ImageModelPicker {
+val keywords = listOf(
+"gpt-image", "seedream", "dall-e", "flux", "imagen", "stable-diffusion",
+"sdxl", "midjourney", "ideogram", "recraft", "kolors", "cogview", "image"
+)
+
+fun pick(models: List<String>): String? {
+for (kw in keywords) {
+val cands = models.filter { it.lowercase().contains(kw) }
+if (cands.isNotEmpty()) {
+return cands.maxWithOrNull(compareBy({ versionKey(it).getOrElse(0) { 0.0 } },
+{ versionKey(it).getOrElse(1) { 0.0 } }))
+}
+}
+return null
+}
+
+fun versionKey(name: String): List<Double> =
+Regex("[0-9]+(\\.[0-9]+)?").findAll(name).map { it.value.toDouble() }.toList()
+}
 
 object VideoModelPicker {
     private val keywords = listOf(
@@ -1797,6 +1866,89 @@ streamJob = null
 }
 }
 
+fun imagePrompt(text: String): String? {
+val t = text.trimmed()
+if (t.isEmpty()) return null
+val patterns = listOf(
+Regex("""(生成|生|做|制作|画|来|搞)(一|一个|一张|幅|个|张)?[^，。,.]{0,6}(图片|图|照片|插画|海报|头像|壁纸|表情包)"""),
+Regex("""画(一|一个|一只|一张|幅)"""),
+Regex("""(生成|生|做|来)(一个|一只|一头|一条|一匹)"""),
+Regex("""(?i)(generate|make|create|draw)\s+(an?\s+)?(image|picture|photo)""")
+)
+for (pat in patterns) {
+val m = pat.find(t) ?: continue
+var prompt = t.substring(m.range.last + 1).trim(' ', '：', ':', '，', ',', '。')
+if (prompt.length < 2) prompt = t
+return prompt
+}
+return null
+}
+
+fun sendImage(prompt: String, size: String) {
+if (streamJob != null) return
+val conv = store.conversation(conversationID) ?: return
+errorText = null
+attachError = null
+conv.messages.add(
+ChatMessage(
+role = "user", content = "🎨 生成图片：$prompt",
+images = images.ifEmpty { null }
+)
+)
+if (conv.title == "新对话") conv.title = prompt.take(20)
+input = ""
+images = emptyList()
+pendingAttachments = emptyList()
+val reply = ChatMessage(role = "assistant", content = "正在生成图片…一般要几十秒，别关 App。")
+val replyID = reply.id
+conv.messages.add(reply)
+store.touchConversations()
+
+val ip = store.imageProvider
+val client = APIClient(ip.baseURL, store.keyFor(ip).trimmed())
+val chosen = (ip.imageModel ?: "").trimmed()
+
+streamJob = scope.launch {
+try {
+var model = chosen
+if (model.isEmpty()) {
+updateMessage(replyID) { it.content = "正在自动识别「${ip.name}」这套 sk 里能生图的模型…" }
+val list = try {
+client.listModels()
+} catch (e: Exception) {
+if (e is CancellationException) throw e
+emptyList()
+}
+val found = ImageModelPicker.pick(list)
+if (found != null) {
+model = found
+store.setImageModel(found, ip)
+updateMessage(replyID) {
+it.content = "识别到生图模型 $found，正在生成…一般要几十秒，别关 App。"
+}
+} else {
+updateMessage(replyID) { it.content = "没有可用的图片模型" }
+store.touchConversations()
+streamJob = null
+return@launch
+}
+}
+val data = client.generateImage(model, prompt, size)
+updateMessage(replyID) { m ->
+m.images = listOf(Base64.encodeToString(data, Base64.NO_WRAP))
+m.content = "图片生成好了。"
+}
+} catch (e: CancellationException) {
+updateMessage(replyID) { it.content = "已停止等待。" }
+} catch (e: Exception) {
+errorText = friendlyError(e)
+updateMessage(replyID) { it.content = "图片没生成出来，看上面的错误提示。" }
+}
+store.touchConversations()
+streamJob = null
+}
+}
+
 fun videoPrompt(text: String): String? {
 val t = text.trimmed()
 if (t.isEmpty()) return null
@@ -1832,6 +1984,20 @@ val n = m.groupValues[1].toIntOrNull()
 if (n!= null && n in 3..30) videoSeconds = n
 }
 sendVideo(prompt)
+return
+}
+val imgPrompt = imagePrompt(text)
+if (imgPrompt != null) {
+if (store.keyFor(store.imageProvider).trimmed().isEmpty()) {
+onSettings()
+return
+}
+val size = when {
+text.contains("横屏") || text.contains("横版") -> "1536x1024"
+text.contains("竖屏") || text.contains("竖版") -> "1024x1536"
+else -> "1024x1024"
+}
+sendImage(imgPrompt, size)
 return
 }
 if (text.isEmpty() && images.isEmpty() && pendingAttachments.isEmpty()) return
@@ -2620,6 +2786,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
     var pickChatModel by remember { mutableStateOf(false) }
     var pickVideoModel by remember { mutableStateOf(false) }
     var pickVideoProvider by remember { mutableStateOf(false) }
+    var pickImageProvider by remember { mutableStateOf(false) }
     var showHelp by remember { mutableStateOf(false) }
     var pickEffort by remember { mutableStateOf(false) }
 
@@ -2778,6 +2945,29 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 }
             }
 
+            SectionCard("生图片") {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clickable { pickImageProvider = true }
+                        .padding(vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("图片服务商", modifier = Modifier.weight(1f))
+                    Text(
+                        (if (store.imageProviderID == null) "跟当前聊天同一套"
+                        else store.imageProvider.name) + " ⌄",
+                        color = Color.Gray
+                    )
+                }
+                OutlinedTextField(
+                    value = store.imageProvider.imageModel ?: "",
+                    onValueChange = { v -> store.setImageModel(v, store.imageProvider) },
+                    placeholder = { Text("能生图的模型名") },
+                    singleLine = true, modifier = Modifier.fillMaxWidth()
+                )
+            }
+
             SectionCard("连接") {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     TextButton(
@@ -2816,7 +3006,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
             SectionCard("高级") {
                 OutlinedTextField(
                     value = store.systemPrompt,
-                    onValueChange = { store.setSystemPrompt(it) },
+                    onValueChange = { store.updateSystemPrompt(it) },
                     placeholder = { Text("系统提示词（可不填）") },
                     modifier = Modifier
                         .fillMaxWidth()
@@ -2869,7 +3059,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 TextButton(onClick = { showHelp = true }) { Text("📖 说明") }
                 Row(Modifier.fillMaxWidth()) {
                     Text("版本", modifier = Modifier.weight(1f))
-                    Text("1.6.25", color = Color.Gray)
+                    Text("1.6.26", color = Color.Gray)
                 }
             }
             Spacer(Modifier.height(24.dp))
@@ -2950,6 +3140,33 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
             onDismiss = { pickVideoModel = false }
         )
     }
+    if (pickImageProvider) {
+        AlertDialog(
+            onDismissRequest = { pickImageProvider = false },
+            title = { Text("图片服务商") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    TextButton(onClick = {
+                        store.setImageProvider(null)
+                        pickImageProvider = false
+                    }) {
+                        Text((if (store.imageProviderID == null) "✓ " else "○ ") + "跟当前聊天同一套")
+                    }
+                    for (p in store.providers) {
+                        TextButton(onClick = {
+                            store.setImageProvider(p.id)
+                            pickImageProvider = false
+                        }) {
+                            Text((if (store.imageProviderID == p.id) "✓ " else "○ ") + p.name)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { pickImageProvider = false }) { Text("取消") }
+            }
+        )
+    }
     if (pickVideoProvider) {
         AlertDialog(
             onDismissRequest = { pickVideoProvider = false },
@@ -2987,7 +3204,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 Column {
                     for ((value, label) in effortLabels) {
                         TextButton(onClick = {
-                            store.setReasoningEffort(value)
+                            store.updateReasoningEffort(value)
                             pickEffort = false
                         }) {
                             Text((if (store.reasoningEffort == value) "✓ " else "○ ") + label)
