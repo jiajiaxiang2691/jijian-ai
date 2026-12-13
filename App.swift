@@ -1719,11 +1719,23 @@ struct MessageRow: View {
                 }
                 if let r = message.reasoning, !r.isEmpty {
                     DisclosureGroup(isExpanded: $showReasoning) {
-                        Text(r)
-                            .font(.footnote)
-                            .foregroundColor(.secondary)
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                        ScrollViewReader { rp in
+                            ScrollView {
+                                Text(r)
+                                    .font(.footnote)
+                                    .foregroundColor(.secondary)
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .id("reasoning-end")
+                            }
+                            .frame(height: 78)
+                            .onChange(of: r) { _ in
+                                if isStreaming { rp.scrollTo("reasoning-end", anchor: .bottom) }
+                            }
+                            .onAppear {
+                                if isStreaming { rp.scrollTo("reasoning-end", anchor: .bottom) }
+                            }
+                        }
                     } label: {
                         Label(message.content.isEmpty && isStreaming ? "思考中…" : "思考过程", systemImage: "brain")
                             .font(.footnote)
