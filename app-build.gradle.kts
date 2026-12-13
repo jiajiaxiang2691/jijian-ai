@@ -12,13 +12,24 @@ android {
         applicationId = "com.jiajiaxiang.skchat"
         minSdk = 26
         targetSdk = 35
-        versionCode = 62
-        versionName = "1.6.37"
+        versionCode = 63
+        versionName = "1.6.38"
+    }
+
+    signingConfigs {
+        create("release") {
+            storeFile = file("../release.p12")
+            storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+            keyAlias = System.getenv("ANDROID_KEY_ALIAS") ?: "jijianai"
+            keyPassword = System.getenv("ANDROID_KEY_PASSWORD")
+            storeType = "PKCS12"
+        }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("release")
         }
     }
 
