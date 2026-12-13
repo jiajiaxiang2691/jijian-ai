@@ -1749,7 +1749,41 @@ fun ConversationListScreen(store: Store, onOpen: (String) -> Unit, onSettings: (
     }
 }
 
-const val HELP_TEXT = "【第一次使用】\n点右上角齿轮进设置 → 添加服务商，填名字、sk（API Key）、接口地址，保存。再选聊天模型：点「获取模型列表」从列表里选，或手填模型名。回到聊天页就能聊了。\n\n【服务商】\n可以存多套 sk。设置里点一套就切换，聊天页右上角也能切。点铅笔编辑名字、sk 和接口地址，左滑（安卓点删除）可以删。接口地址填中转站域名就行，App 会自动补全。\n\n【聊天】\n回复是流式的，思考过程可以点开看。长按文字可以选中复制，自己发的也能选。退出聊天页面不会中断回复，回来就能看到。\n\n【发图片、视频、文件】\n点输入框左边的 + ：发照片让 AI 看图；发视频会截取画面给 AI 看，自己发的视频点开能播放；发文件可以读文本、PDF、Word、Excel、PPT 里的文字。\n\n【生成视频】\n不用点按钮，直接在聊天里打字说「生成一个视频：海边日落」，就按你这句话生成。想指定规格写在话里，比如「横屏，15 秒」，不写默认竖屏 10 秒。附一张图再说生成视频，那张图会作首帧。生成好的视频在聊天里点开播放，可以保存和分享。\n\n【生视频用哪套 sk】\n聊天和生视频可以用不同的服务商：App 会自动在所有服务商里找能生视频的模型。没有可用视频模型时，App 会直接回复「没有可用的视频模型」。注意：聊天模型（比如 gpt 系列）不能生视频，得是 sora、veo、kling、seedance 这类名字带 video 的模型。\n\n【系统提示词】\n设置 → 高级里填，比如「回我问题的时候记得叫我大王」。这是最高优先级指令，每一轮都会提醒模型遵守。\n\n【思考强度】\n自动：模型自己决定；不思考：最快；低/中/高：想得越久答得越细；拉满：想最久。模型不一定都认这个设置，不认就没效果。\n\n【对话管理】\n左上角返回对话列表，新建对话在列表页。长按对话可以改名、删除。打开旧对话会自动停在最新消息。\n\n【报错怎么办】\nApp 会把错误说成人话：sk 不对、余额不足、地址或模型名写错、太频繁、服务器忙、网络断开（开了代理时先关代理或把接口域名设直连试试）。\n\n【反馈与分享】\n设置 → 关于：点「反馈」提交问题，写清怎么复现；点「分享」把下载链接发给朋友。朋友下载后自签安装（免费签名 7 天，到期重签，数据不丢）。"
+const val HELP_TEXT = "【第一次使用】
+点右上角齿轮进设置 → 添加服务商，填名字、sk（API Key）、接口地址，保存。再选聊天模型：点「获取模型列表」从列表里选，或手填模型名。回到聊天页就能聊了。
+
+【服务商】
+可以存多套 sk。设置里点一套就切换，聊天页右上角也能切。点铅笔编辑名字、sk 和接口地址，左滑可以删。接口地址填中转站域名就行，App 会自动补全。
+
+【聊天】
+回复是流式的，思考过程可以点开看。长按文字可以选中复制，自己发的也能选。退出聊天页面不会中断回复，回来就能看到。键盘开着时点一下聊天背景，键盘自动收起。
+
+【发图片、视频、文件】
+点输入框左边的 + ：发照片让 AI 看图；发视频会截取画面给 AI 看，自己发的视频点开能播放；发文件可以读文本、PDF、Word、Excel、PPT 里的文字。
+
+【打开链接】
+直接把链接发给 AI，App 会先打开网页把内容读给它，再回答你。需要提取码的下载页只能读到页面信息，下不了文件。
+
+【生成图片】
+不用点按钮，直接打字说「生成一张图片：粉色的小猪」，App 自动在所有服务商里找能生图的模型。生成好的图片长按可以保存到相册和分享。没有可用图片模型时，App 会直接回复「没有可用的图片模型」。
+
+【生成视频】
+直接打字说「生成一个视频：海边日落」，App 自动在所有服务商里找能生视频的模型。想指定规格写在话里，比如「横屏，15 秒」，不写默认竖屏 10 秒。附一张图再说生成视频，那张图会作首帧。生成好的视频点开播放，可以保存和分享。没有可用视频模型时，App 会直接回复「没有可用的视频模型」。
+
+【系统提示词】
+设置 → 高级里填，比如「回我问题的时候记得叫我大王」。这是最高优先级指令，每一轮都会提醒模型遵守。
+
+【思考强度】
+自动：模型自己决定；不思考：最快；低/中/高：想得越久答得越细；拉满：想最久。模型不一定都认这个设置，不认就没效果。
+
+【对话管理】
+主页从左往右划进设置，从右往左划新开一个聊天。长按对话可以改名、删除。打开旧对话会自动停在最新消息。
+
+【报错怎么办】
+App 会把错误说成人话：sk 不对、余额不足、地址或模型名写错、太频繁、服务器忙、网络断开（开了代理时先关代理或把接口域名设直连试试）。
+
+【反馈与分享】
+设置 → 关于：点「反馈」提交问题，写清怎么复现；点「分享」把下载链接发给朋友。"
 
 object AppScope {
 val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -2927,7 +2961,9 @@ fun VideoPlayerDialog(fileName: String, onDismiss: () -> Unit) {
 @Composable
 fun SectionCard(title: String, footer: String? = null, content: @Composable () -> Unit) {
     Column(Modifier.fillMaxWidth()) {
-        Text(title, fontSize = 13.sp, color = Color.Gray, modifier = Modifier.padding(start = 4.dp, bottom = 6.dp))
+        if (title.isNotEmpty()) {
+            Text(title, fontSize = 13.sp, color = Color.Gray, modifier = Modifier.padding(start = 4.dp, bottom = 6.dp))
+        }
         Column(
             Modifier
                 .fillMaxWidth()
@@ -3203,7 +3239,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 }
             }
 
-            SectionCard("连接") {
+            SectionCard("") {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     TextButton(
                         enabled = !testing,
@@ -3262,7 +3298,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 }
             }
 
-            SectionCard("危险区") {
+            SectionCard("") {
                 TextButton(onClick = { confirmClear = true }) {
                     Text("清空所有对话", color = Color.Red)
                 }
@@ -3280,7 +3316,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                     } catch (e: Exception) {
                         Toast.makeText(ctx, "打不开浏览器", Toast.LENGTH_SHORT).show()
                     }
-                }) { Text("🐞 反馈") }
+                }) { Text("反馈") }
                 TextButton(onClick = {
                     val intent = Intent(Intent.ACTION_SEND).apply {
                         type = "text/plain"
@@ -3291,10 +3327,10 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                     }
                     ctx.startActivity(Intent.createChooser(intent, "分享"))
                 }) { Text("分享") }
-                TextButton(onClick = { showHelp = true }) { Text("📖 说明") }
+                TextButton(onClick = { showHelp = true }) { Text("说明") }
                 Row(Modifier.fillMaxWidth()) {
                     Text("版本", modifier = Modifier.weight(1f))
-                    Text("1.6.33", color = Color.Gray)
+                    Text("1.6.34", color = Color.Gray)
                 }
             }
             Spacer(Modifier.height(24.dp))
