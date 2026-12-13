@@ -6,6 +6,7 @@ import UniformTypeIdentifiers
 import CoreTransferable
 import AVFoundation
 import PDFKit
+import Compression
 
 // MARK: - App
 
@@ -117,26 +118,88 @@ enum Keychain {
 
 // MARK: - Settings
 
+struct Provider: Identifiable, Codable, Equatable {
+    var id = UUID()
+    var name: String
+    var baseURL: String
+    var model: String = ""
+    var models: [String] = []
+}
+
 final class AppSettings: ObservableObject {
     private let d = UserDefaults.standard
 
-    @Published var apiKey: String { didSet { Keychain.set(apiKey, for: "apiKey") } }
-    @Published var baseURL: String { didSet { d.set(baseURL, forKey: "baseURL") } }
-    @Published var model: String { didSet { d.set(model, forKey: "model") } }
+    @Published var providers: [Provider] = [] { didSet { persist() } }
+    @Published var activeID: UUID? { didSet { d.set(activeID?.uuidString, forKey: "activeProvider") } }
     @Published var systemPrompt: String { didSet { d.set(systemPrompt, forKey: "systemPrompt") } }
     @Published var useTemperature: Bool { didSet { d.set(useTemperature, forKey: "useTemperature") } }
     @Published var temperature: Double { didSet { d.set(temperature, forKey: "temperature") } }
-    @Published var savedModels: [String] { didSet { d.set(savedModels, forKey: "savedModels") } }
 
     init() {
-        apiKey = Keychain.get("apiKey") ?? ""
-        baseURL = d.string(forKey: "baseURL") ?? "https://api.openai.com/v1"
-        model = d.string(forKey: "model") ?? ""
         systemPrompt = d.string(forKey: "systemPrompt") ?? ""
         useTemperature = d.bool(forKey: "useTemperature")
         temperature = (d.object(forKey: "temperature") as? Double) ?? 0.7
-        savedModels = d.stringArray(forKey: "savedModels") ?? []
+        if let data = d.data(forKey: "providers"),
+           let list = try? JSONDecoder().decode([Provider].self, from: data), !list.isEmpty {
+            providers = list
+            activeID = d.string(forKey: "activeProvider").flatMap(UUID.init(uuidString:)) ?? list.first?.id
+        } else {
+            // 从旧版本（一套 sk）迁过来
+            var p = Provider(name: "默认",
+                             baseURL: d.string(forKey: "baseURL") ?? "https://api.openai.com/v1",
+                             model: d.string(forKey: "model") ?? "",
+                             models: d.stringArray(forKey: "savedModels") ?? [])
+            providers = [p]
+            activeID = p.id
+            if let old = Keychain.get("apiKey"), !old.isEmpty {
+                Keychain.set(old, for: "key-\(p.id.uuidString)")
+            }
+            p.models = providers[0].models
+            persist()
+        }
     }
+
+    private func persist() {
+        if let data = try? JSONEncoder().encode(providers) { d.set(data, forKey: "providers") }
+    }
+
+    var activeIndex: Int {
+        providers.firstIndex { $0.id == activeID } ?? 0
+    }
+
+    var active: Provider {
+        get { providers.isEmpty ? Provider(name: "默认", baseURL: "https://api.openai.com/v1") : providers[min(activeIndex, providers.count - 1)] }
+        set {
+            if providers.isEmpty { providers = [newValue]; activeID = newValue.id }
+            else { providers[activeIndex] = newValue }
+        }
+    }
+
+    func key(for p: Provider) -> String { Keychain.get("key-\(p.id.uuidString)") ?? "" }
+    func setKey(_ v: String, for p: Provider) { Keychain.set(v, for: "key-\(p.id.uuidString)") }
+
+    func addProvider() -> Provider {
+        let p = Provider(name: "服务商 \(providers.count + 1)", baseURL: "https://api.openai.com/v1")
+        providers.append(p)
+        activeID = p.id
+        return p
+    }
+
+    func deleteProvider(_ p: Provider) {
+        guard providers.count > 1 else { return }
+        Keychain.set("", for: "key-\(p.id.uuidString)")
+        providers.removeAll { $0.id == p.id }
+        if activeID == p.id { activeID = providers.first?.id }
+    }
+
+    // 当前服务商的快捷访问（旧代码沿用）
+    var apiKey: String {
+        get { key(for: active) }
+        set { setKey(newValue, for: active); objectWillChange.send() }
+    }
+    var baseURL: String { get { active.baseURL } set { var p = active; p.baseURL = newValue; active = p } }
+    var model: String { get { active.model } set { var p = active; p.model = newValue; active = p } }
+    var savedModels: [String] { get { active.models } set { var p = active; p.models = newValue; active = p } }
 
     var trimmedKey: String { apiKey.trimmingCharacters(in: .whitespacesAndNewlines) }
     var isReady: Bool { !trimmedKey.isEmpty && !model.trimmingCharacters(in: .whitespaces).isEmpty }
@@ -146,12 +209,61 @@ final class AppSettings: ObservableObject {
 
 struct APIError: LocalizedError {
     let message: String
+    var status: Int? = nil
     var errorDescription: String? { message }
+
+    var friendly: String {
+        let m = message
+        let low = m.lowercased()
+        if let st = status {
+            switch st {
+            case 401, 403: return "sk 不对或者没权限。检查一下 sk 有没有复制全、接口地址是不是这家的。\n（\(m)）"
+            case 402: return "余额不足或没开通。去这家后台充点钱，或者换一套 sk。\n（\(m)）"
+            case 404: return "找不到这个接口或模型。多半是接口地址或模型名写错了。\n（\(m)）"
+            case 408: return "等太久没回音。可能是网络慢，或者这个模型排队。\n（\(m)）"
+            case 413: return "发的东西太大了（文件太长或图片太多）。拆小一点再发。\n（\(m)）"
+            case 429: return "请求太频繁或额度用完了。等一会儿再发，或者去后台看额度。\n（\(m)）"
+            case 500...599: return "这家服务器自己出问题了，不是你的错。等会儿再试，或者换一套 sk。\n（\(m)）"
+            default: return "接口拒绝了（HTTP \(st)）：\(m)"
+            }
+        }
+        if low.contains("insufficient") || low.contains("balance") || low.contains("quota") {
+            return "余额或额度不够了。去这家后台充钱，或者换一套 sk。\n（\(m)）"
+        }
+        if low.contains("invalid api key") || low.contains("incorrect api key") || low.contains("unauthorized") {
+            return "sk 不对。检查有没有复制全、是不是这家的 key。\n（\(m)）"
+        }
+        if low.contains("model") && (low.contains("not found") || low.contains("does not exist") || low.contains("invalid")) {
+            return "模型名不对。这个 sk 下面没有这个模型，点“获取模型列表”选一个。\n（\(m)）"
+        }
+        if low.contains("context") || low.contains("maximum length") || low.contains("too long") {
+            return "对话太长，超过这个模型的上下文了。开个新对话，或者删掉前面几条。\n（\(m)）"
+        }
+        return m
+    }
 }
 
 enum StreamEvent {
     case content(String)
     case reasoning(String)
+    case usage(prompt: Int, completion: Int)
+    case finish(String)
+}
+
+func friendlyError(_ error: Error) -> String {
+    if let e = error as? APIError { return e.friendly }
+    if let e = error as? URLError {
+        switch e.code {
+        case .timedOut: return "等太久没回音。可能是网络慢，或者这个模型排队。\n（\(e.localizedDescription)）"
+        case .networkConnectionLost, .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed:
+            return "连不上服务器，连接半路断了。常见原因：代理软件（比如小火箭）把这个地址掐了。关掉代理、或者把这个域名设成直连，再试一次。也可能是 Colab 那种临时地址已经断了。\n（\(e.localizedDescription)）"
+        case .notConnectedToInternet: return "手机没网。\n（\(e.localizedDescription)）"
+        case .secureConnectionFailed, .serverCertificateUntrusted, .serverCertificateHasBadDate:
+            return "安全连接失败，接口地址可能不对，或者代理在中间拦。\n（\(e.localizedDescription)）"
+        default: return "网络出错：\(e.localizedDescription)"
+        }
+    }
+    return error.localizedDescription
 }
 
 struct APIClient {
@@ -196,7 +308,7 @@ struct APIClient {
     func listModels() async throws -> [String] {
         let (data, resp) = try await URLSession.shared.data(for: try makeRequest("/models"))
         if let h = resp as? HTTPURLResponse, !(200..<300).contains(h.statusCode) {
-            throw APIError(message: "HTTP \(h.statusCode)：" + Self.errorText(data))
+            throw APIError(message: Self.errorText(data), status: h.statusCode)
         }
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let arr = obj["data"] as? [[String: Any]] else {
@@ -212,7 +324,7 @@ struct APIClient {
                 do {
                     var r = try client.makeRequest("/chat/completions", method: "POST")
                     r.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-                    var body: [String: Any] = ["model": model, "messages": messages, "stream": true]
+                    var body: [String: Any] = ["model": model, "messages": messages, "stream": true, "stream_options": ["include_usage": true]]
                     if let t = temperature { body["temperature"] = t }
                     r.httpBody = try JSONSerialization.data(withJSONObject: body)
 
@@ -223,7 +335,7 @@ struct APIClient {
                             data.append(b)
                             if data.count > 20000 { break }
                         }
-                        throw APIError(message: "HTTP \(h.statusCode)：" + APIClient.errorText(data))
+                        throw APIError(message: APIClient.errorText(data), status: h.statusCode)
                     }
 
                     var gotAny = false
@@ -240,7 +352,15 @@ struct APIClient {
                         guard let d = payload.data(using: .utf8),
                               let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { continue }
                         if obj["error"] != nil { throw APIError(message: APIClient.errorText(d)) }
+                        if let u = obj["usage"] as? [String: Any] {
+                            let pt = (u["prompt_tokens"] as? Int) ?? 0
+                            let ct = (u["completion_tokens"] as? Int) ?? 0
+                            if pt > 0 || ct > 0 { continuation.yield(.usage(prompt: pt, completion: ct)) }
+                        }
                         guard let choices = obj["choices"] as? [[String: Any]], let first = choices.first else { continue }
+                        if let fr = first["finish_reason"] as? String, !fr.isEmpty {
+                            continuation.yield(.finish(fr))
+                        }
                         let delta = (first["delta"] as? [String: Any]) ?? (first["message"] as? [String: Any]) ?? [:]
                         if let rc = (delta["reasoning_content"] as? String) ?? (delta["reasoning"] as? String), !rc.isEmpty {
                             gotAny = true
@@ -260,6 +380,11 @@ struct APIClient {
                            let msg = choices.first?["message"] as? [String: Any] {
                             if let rc = msg["reasoning_content"] as? String, !rc.isEmpty { continuation.yield(.reasoning(rc)) }
                             if let c = msg["content"] as? String { continuation.yield(.content(c)) }
+                            if let u = obj["usage"] as? [String: Any] {
+                                continuation.yield(.usage(prompt: (u["prompt_tokens"] as? Int) ?? 0,
+                                                          completion: (u["completion_tokens"] as? Int) ?? 0))
+                            }
+                            if let fr = choices.first?["finish_reason"] as? String { continuation.yield(.finish(fr)) }
                         } else if !raw.isEmpty {
                             throw APIError(message: APIClient.errorText(d))
                         } else {
@@ -395,8 +520,16 @@ enum AttachmentLoader {
             return .attachment(Attachment(name: name, kind: "file", text: clip(text), note: "PDF \(doc.pageCount) 页"))
         }
 
-        if ["docx", "doc", "xlsx", "xls", "pptx", "ppt", "pages", "numbers", "key", "zip", "rar", "7z"].contains(ext) {
-            throw APIError(message: "\(name)：这种格式暂时读不了。Word / Excel / PPT 可以先导出成 PDF 再发，表格也可以导出成 CSV")
+        if ["docx", "xlsx", "pptx"].contains(ext) {
+            let d = try Data(contentsOf: url)
+            if d.count > 30_000_000 { throw APIError(message: "\(name) 太大了（超过 30MB）") }
+            let text = try OfficeReader.text(from: d, ext: ext)
+            if text.trimmed.isEmpty { throw APIError(message: "\(name) 里没读到文字") }
+            return .attachment(Attachment(name: name, kind: "file", text: clip(text),
+                                          note: ext == "docx" ? "Word" : (ext == "xlsx" ? "Excel" : "PPT")))
+        }
+        if ["doc", "xls", "ppt", "pages", "numbers", "key", "zip", "rar", "7z"].contains(ext) {
+            throw APIError(message: "\(name)：这是老格式（.doc/.xls/.ppt）或压缩包，读不了。在电脑上另存为 .docx/.xlsx/.pptx 或导出 PDF 再发")
         }
 
         let d = try Data(contentsOf: url)
@@ -440,6 +573,205 @@ enum AttachmentLoader {
     }
 }
 
+// MARK: - Office (docx / xlsx / pptx)
+
+enum ZipReader {
+    struct Entry { let name: String; let method: UInt16; let offset: Int; let compressed: Int }
+
+    static func entries(_ d: Data) -> [Entry] {
+        let b = [UInt8](d)
+        guard b.count > 22 else { return [] }
+        func u16(_ i: Int) -> Int { i + 1 < b.count ? Int(b[i]) | Int(b[i + 1]) << 8 : 0 }
+        func u32(_ i: Int) -> Int { i + 3 < b.count ? Int(b[i]) | Int(b[i + 1]) << 8 | Int(b[i + 2]) << 16 | Int(b[i + 3]) << 24 : 0 }
+        var eocd = -1
+        var i = b.count - 22
+        while i >= 0 && b.count - i < 66000 {
+            if b[i] == 0x50 && b[i + 1] == 0x4B && b[i + 2] == 0x05 && b[i + 3] == 0x06 { eocd = i; break }
+            i -= 1
+        }
+        guard eocd >= 0 else { return [] }
+        let count = u16(eocd + 10)
+        var p = u32(eocd + 16)
+        var out: [Entry] = []
+        for _ in 0..<count {
+            guard p + 46 <= b.count, b[p] == 0x50, b[p + 1] == 0x4B, b[p + 2] == 0x01, b[p + 3] == 0x02 else { break }
+            let method = UInt16(u16(p + 10))
+            let comp = u32(p + 20)
+            let nameLen = u16(p + 28)
+            let extraLen = u16(p + 30)
+            let commentLen = u16(p + 32)
+            let local = u32(p + 42)
+            let nameStart = p + 46
+            let name = String(bytes: b[nameStart..<min(b.count, nameStart + nameLen)], encoding: .utf8) ?? ""
+            out.append(Entry(name: name, method: method, offset: local, compressed: comp))
+            p = nameStart + nameLen + extraLen + commentLen
+        }
+        return out
+    }
+
+    static func data(_ d: Data, entry: Entry) -> Data? {
+        let b = [UInt8](d)
+        func u16(_ i: Int) -> Int { i + 1 < b.count ? Int(b[i]) | Int(b[i + 1]) << 8 : 0 }
+        let p = entry.offset
+        guard p + 30 <= b.count, b[p] == 0x50, b[p + 1] == 0x4B, b[p + 2] == 0x03, b[p + 3] == 0x04 else { return nil }
+        let start = p + 30 + u16(p + 26) + u16(p + 28)
+        let end = min(b.count, start + entry.compressed)
+        guard start < end else { return nil }
+        let raw = Data(b[start..<end])
+        if entry.method == 0 { return raw }
+        if entry.method == 8 { return inflate(raw) }
+        return nil
+    }
+
+    static func inflate(_ raw: Data) -> Data? {
+        var capacity = max(65536, raw.count * 8)
+        for _ in 0..<6 {
+            var out = Data(count: capacity)
+            let written: Int = out.withUnsafeMutableBytes { dst -> Int in
+                guard let dstBase = dst.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return 0 }
+                return raw.withUnsafeBytes { src -> Int in
+                    guard let srcBase = src.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return 0 }
+                    var stream = compression_stream(dst_ptr: dstBase, dst_size: capacity,
+                                                    src_ptr: srcBase, src_size: raw.count, state: nil)
+                    guard compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB) == COMPRESSION_STATUS_OK else { return 0 }
+                    defer { compression_stream_destroy(&stream) }
+                    let status = compression_stream_process(&stream, Int32(COMPRESSION_STREAM_FINALIZE.rawValue))
+                    if status == COMPRESSION_STATUS_END || status == COMPRESSION_STATUS_OK {
+                        return capacity - stream.dst_size
+                    }
+                    return -1
+                }
+            }
+            if written > 0 { return out.prefix(written) }
+            if written == 0 { return nil }
+            capacity *= 4
+            if capacity > 200_000_000 { return nil }
+        }
+        return nil
+    }
+}
+
+enum OfficeReader {
+    static func text(from d: Data, ext: String) throws -> String {
+        let entries = ZipReader.entries(d)
+        guard !entries.isEmpty else { throw APIError(message: "这个文件打不开，可能不是真正的 Office 文件") }
+        func part(_ name: String) -> String? {
+            guard let e = entries.first(where: { $0.name == name }),
+                  let raw = ZipReader.data(d, entry: e) else { return nil }
+            return String(data: raw, encoding: .utf8)
+        }
+        func parts(matching: (String) -> Bool) -> [String] {
+            entries.filter { matching($0.name) }
+                .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+                .compactMap { e in ZipReader.data(d, entry: e).flatMap { String(data: $0, encoding: .utf8) } }
+        }
+
+        switch ext {
+        case "docx":
+            guard let xml = part("word/document.xml") else { throw APIError(message: "Word 文件里找不到正文") }
+            return strip(xml, paragraphTags: ["w:p"], breakTags: ["w:br", "w:tab"])
+        case "pptx":
+            let slides = parts { $0.hasPrefix("ppt/slides/slide") && $0.hasSuffix(".xml") }
+            guard !slides.isEmpty else { throw APIError(message: "PPT 里找不到幻灯片") }
+            return slides.enumerated().map { i, xml in
+                "【第 \(i + 1) 页】\n" + strip(xml, paragraphTags: ["a:p"], breakTags: ["a:br"])
+            }.joined(separator: "\n\n")
+        case "xlsx":
+            var shared: [String] = []
+            if let xml = part("xl/sharedStrings.xml") {
+                for si in xml.components(separatedBy: "</si>") {
+                    shared.append(textRuns(si).joined())
+                }
+            }
+            let sheets = parts { $0.hasPrefix("xl/worksheets/sheet") && $0.hasSuffix(".xml") }
+            guard !sheets.isEmpty else { throw APIError(message: "Excel 里找不到工作表") }
+            return sheets.enumerated().map { i, xml in
+                "【工作表 \(i + 1)】\n" + sheetText(xml, shared: shared)
+            }.joined(separator: "\n\n")
+        default:
+            throw APIError(message: "不支持的格式")
+        }
+    }
+
+    static func textRuns(_ xml: String) -> [String] {
+        var out: [String] = []
+        let ns = xml as NSString
+        if let re = try? NSRegularExpression(pattern: "<(?:\w+:)?t(?:\\s[^>]*)?>([^<]*)</(?:\w+:)?t>") {
+            for m in re.matches(in: xml, range: NSRange(location: 0, length: ns.length)) where m.numberOfRanges > 1 {
+                out.append(unescape(ns.substring(with: m.range(at: 1))))
+            }
+        }
+        return out
+    }
+
+    static func strip(_ xml: String, paragraphTags: [String], breakTags: [String]) -> String {
+        var x = xml
+        for t in paragraphTags { x = x.replacingOccurrences(of: "</\(t)>", with: "\n") }
+        for t in breakTags {
+            x = x.replacingOccurrences(of: "<\(t)/>", with: "\n")
+            x = x.replacingOccurrences(of: "<\(t) />", with: "\n")
+        }
+        // 只保留文字节点
+        var out = ""
+        var rest = x[...]
+        while let open = rest.range(of: "<") {
+            out += unescape(String(rest[..<open.lowerBound]))
+            guard let close = rest.range(of: ">", range: open.upperBound..<rest.endIndex) else { break }
+            rest = rest[close.upperBound...]
+        }
+        out += unescape(String(rest))
+        return out.components(separatedBy: "\n")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+    }
+
+    static func sheetText(_ xml: String, shared: [String]) -> String {
+        var lines: [String] = []
+        let ns = xml as NSString
+        guard let rowRe = try? NSRegularExpression(pattern: "<row[^>]*>(.*?)</row>", options: [.dotMatchesLineSeparators]),
+              let cellRe = try? NSRegularExpression(pattern: "<c\\b([^>]*)>(.*?)</c>", options: [.dotMatchesLineSeparators]) else { return "" }
+        for rm in rowRe.matches(in: xml, range: NSRange(location: 0, length: ns.length)) where rm.numberOfRanges > 1 {
+            let rowXML = ns.substring(with: rm.range(at: 1))
+            let rns = rowXML as NSString
+            var cells: [String] = []
+            for cm in cellRe.matches(in: rowXML, range: NSRange(location: 0, length: rns.length)) where cm.numberOfRanges > 2 {
+                let attrs = rns.substring(with: cm.range(at: 1))
+                let inner = rns.substring(with: cm.range(at: 2))
+                if attrs.contains("t=\"s\"") {
+                    let v = value(inner)
+                    if let idx = Int(v), idx >= 0, idx < shared.count { cells.append(shared[idx]) } else { cells.append(v) }
+                } else if attrs.contains("t=\"inlineStr\"") || attrs.contains("t=\"str\"") {
+                    let runs = textRuns(inner)
+                    cells.append(runs.isEmpty ? value(inner) : runs.joined())
+                } else {
+                    cells.append(value(inner))
+                }
+            }
+            let line = cells.joined(separator: "\t").trimmingCharacters(in: .whitespaces)
+            if !line.isEmpty { lines.append(line) }
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    static func value(_ xml: String) -> String {
+        let ns = xml as NSString
+        if let re = try? NSRegularExpression(pattern: "<v>([^<]*)</v>"),
+           let m = re.firstMatch(in: xml, range: NSRange(location: 0, length: ns.length)), m.numberOfRanges > 1 {
+            return unescape(ns.substring(with: m.range(at: 1)))
+        }
+        return ""
+    }
+
+    static func unescape(_ s: String) -> String {
+        var r = s
+        for (a, b) in [("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&apos;", "'"), ("&#10;", "\n"), ("&#9;", "\t"), ("&amp;", "&")] {
+            r = r.replacingOccurrences(of: a, with: b)
+        }
+        return r
+    }
+}
+
 struct AttachmentChip: View {
     let attachment: Attachment
     var onRemove: (() -> Void)? = nil
@@ -478,6 +810,16 @@ struct AttachmentChip: View {
         .clipShape(RoundedRectangle(cornerRadius: 10))
         .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color(.separator), lineWidth: 0.5))
     }
+}
+
+func estimateTokens(_ s: String) -> Int {
+    if s.isEmpty { return 0 }
+    var cjk = 0
+    var other = 0
+    for ch in s {
+        if ch.unicodeScalars.contains(where: { $0.value >= 0x2E80 }) { cjk += 1 } else { other += 1 }
+    }
+    return cjk + other / 4
 }
 
 // MARK: - Helpers
@@ -581,6 +923,8 @@ struct ChatView: View {
     @State private var streamTask: Task<Void, Never>?
     @State private var errorText: String?
     @State private var showSettings = false
+    @State private var lastUsage: (prompt: Int, completion: Int)?
+    @State private var lastFinish: String?
 
     private var conversation: Conversation? {
         store.conversations.first { $0.id == conversationID }
@@ -594,7 +938,7 @@ struct ChatView: View {
                         if (conversation?.messages ?? []).isEmpty {
                             VStack(spacing: 8) {
                                 Text("有什么想问的？").font(.title3.weight(.semibold))
-                                Text("当前模型：\(settings.model.isEmpty ? "未设置" : settings.model)")
+                                Text("\(settings.active.name) · \(settings.model.isEmpty ? "未设置模型" : settings.model)")
                                     .font(.footnote).foregroundColor(.secondary)
                             }
                             .frame(maxWidth: .infinity)
@@ -606,6 +950,7 @@ struct ChatView: View {
                                 message: m,
                                 isStreaming: streamTask != nil && m.id == msgs.last?.id,
                                 onRegenerate: regenAction(for: m, last: msgs.last?.id),
+                                onContinue: continueAction(for: m, last: msgs.last?.id),
                                 onDelete: { deleteMessage(m.id) }
                             )
                             .id(m.id)
@@ -615,7 +960,7 @@ struct ChatView: View {
                                 Label("出错了", systemImage: "exclamationmark.triangle.fill")
                                     .foregroundColor(.red)
                                 Text(e).font(.footnote).textSelection(.enabled)
-                                Button("重试") { errorText = nil; generate() }
+                                Button("重试") { errorText = nil; retryLast() }
                                     .buttonStyle(.bordered)
                             }
                             .padding(12)
@@ -642,7 +987,24 @@ struct ChatView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .navigationBarTrailing) {
-                Button { showSettings = true } label: { Image(systemName: "slider.horizontal.3") }
+                Menu {
+                    ForEach(settings.providers) { p in
+                        Button {
+                            settings.activeID = p.id
+                            lastUsage = nil
+                        } label: {
+                            Label("\(p.name) · \(p.model.isEmpty ? "未选模型" : p.model)",
+                                  systemImage: p.id == settings.activeID ? "checkmark.circle.fill" : "circle")
+                        }
+                    }
+                    Divider()
+                    Button { showSettings = true } label: { Label("管理服务商", systemImage: "gearshape") }
+                } label: {
+                    HStack(spacing: 2) {
+                        Text(settings.active.name).font(.subheadline)
+                        Image(systemName: "chevron.down").font(.caption2)
+                    }
+                }
             }
         }
         .sheet(isPresented: $showSettings) { SettingsView(onClearAll: nil) }
@@ -651,8 +1013,31 @@ struct ChatView: View {
         }
     }
 
+    private var usageText: String {
+        let est = estimatedTokens
+        if let u = lastUsage, u.prompt > 0 {
+            return "上次：输入 \(u.prompt) + 输出 \(u.completion) token · 本对话约 \(max(est, u.prompt)) token"
+        }
+        return est > 0 ? "本对话约 \(est) token（估算）" : ""
+    }
+
+    private var estimatedTokens: Int {
+        var total = estimateTokens(settings.systemPrompt)
+        for m in conversation?.messages ?? [] {
+            total += estimateTokens(m.role == "user" ? m.fullText : m.content) + 4 + m.allImages.count * 800
+        }
+        return total
+    }
+
     private var inputBar: some View {
         VStack(spacing: 6) {
+            if !usageText.isEmpty {
+                Text(usageText)
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12)
+            }
             if loadingAttachments {
                 HStack(spacing: 8) {
                     ProgressView()
@@ -815,6 +1200,27 @@ struct ChatView: View {
         generate()
     }
 
+    private func continueAction(for m: ChatMessage, last: UUID?) -> (() -> Void)? {
+        guard m.role == "assistant", m.id == last, streamTask == nil, !m.content.isEmpty else { return nil }
+        if let f = lastFinish, f == "stop" || f == "end_turn" { return nil }
+        return { continueReply() }
+    }
+
+    private func continueReply() {
+        guard let idx = store.index(of: conversationID),
+              let last = store.conversations[idx].messages.last, last.role == "assistant" else { return }
+        errorText = nil
+        generate(continueFrom: last.id)
+    }
+
+    private func retryLast() {
+        guard let idx = store.index(of: conversationID) else { return }
+        if let last = store.conversations[idx].messages.last, last.role == "assistant" {
+            store.conversations[idx].messages.removeLast()
+        }
+        generate()
+    }
+
     private func regenAction(for m: ChatMessage, last: UUID?) -> (() -> Void)? {
         guard m.role == "assistant", m.id == last, streamTask == nil else { return nil }
         return { regenerate() }
@@ -840,7 +1246,7 @@ struct ChatView: View {
         change(&store.conversations[i].messages[j])
     }
 
-    private func generate() {
+    private func generate(continueFrom: UUID? = nil) {
         guard streamTask == nil, let idx = store.index(of: conversationID) else { return }
         var history: [[String: Any]] = []
         if !settings.systemPrompt.trimmed.isEmpty {
@@ -849,11 +1255,20 @@ struct ChatView: View {
         for m in store.conversations[idx].messages where !(m.role == "assistant" && m.content.isEmpty) {
             history.append(m.apiPayload)
         }
+        if continueFrom != nil {
+            history.append(["role": "user", "content": "（上一条回答被截断了，请从断掉的地方接着往下写，不要重复已经写过的内容，也不要重新开头。）"])
+        }
         guard !history.isEmpty else { return }
 
-        let reply = ChatMessage(role: "assistant", content: "")
-        let replyID = reply.id
-        store.conversations[idx].messages.append(reply)
+        let replyID: UUID
+        if let cid = continueFrom {
+            replyID = cid
+        } else {
+            let reply = ChatMessage(role: "assistant", content: "")
+            replyID = reply.id
+            store.conversations[idx].messages.append(reply)
+        }
+        lastFinish = nil
 
         let client = APIClient(baseURL: settings.baseURL, apiKey: settings.trimmedKey)
         let model = settings.model.trimmed
@@ -862,17 +1277,21 @@ struct ChatView: View {
         streamTask = Task {
             do {
                 for try await ev in client.stream(model: model, messages: history, temperature: temp) {
-                    updateMessage(replyID) { m in
-                        switch ev {
-                        case .content(let s): m.content += s
-                        case .reasoning(let s): m.reasoning = (m.reasoning ?? "") + s
-                        }
+                    switch ev {
+                    case .content(let s):
+                        updateMessage(replyID) { $0.content += s }
+                    case .reasoning(let s):
+                        updateMessage(replyID) { $0.reasoning = ($0.reasoning ?? "") + s }
+                    case .usage(let pt, let ct):
+                        lastUsage = (pt, ct)
+                    case .finish(let f):
+                        lastFinish = f
                     }
                 }
             } catch is CancellationError {
             } catch let e as URLError where e.code == .cancelled {
             } catch {
-                errorText = error.localizedDescription
+                errorText = friendlyError(error)
             }
             if let i = store.index(of: conversationID),
                let j = store.conversations[i].messages.firstIndex(where: { $0.id == replyID }) {
@@ -892,6 +1311,7 @@ struct MessageRow: View {
     let message: ChatMessage
     let isStreaming: Bool
     let onRegenerate: (() -> Void)?
+    var onContinue: (() -> Void)? = nil
     let onDelete: () -> Void
     @State private var showReasoning = false
 
@@ -947,6 +1367,13 @@ struct MessageRow: View {
                 } else if isStreaming && (message.reasoning ?? "").isEmpty {
                     ProgressView().padding(10)
                 }
+                if let cont = onContinue, !isStreaming {
+                    Button { cont() } label: {
+                        Label("接着写", systemImage: "arrow.turn.down.right").font(.caption)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
             }
             if !isUser { Spacer(minLength: 24) }
         }
@@ -974,6 +1401,11 @@ struct SettingsView: View {
     @State private var showKey = false
     @State private var confirmClear = false
 
+    private var nameBinding: Binding<String> {
+        Binding(get: { settings.active.name },
+                set: { var p = settings.active; p.name = $0; settings.active = p })
+    }
+
     private let presets: [(String, String)] = [
         ("OpenAI", "https://api.openai.com/v1"),
         ("DeepSeek", "https://api.deepseek.com/v1"),
@@ -986,6 +1418,47 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section {
+                    ForEach(settings.providers) { p in
+                        Button {
+                            settings.activeID = p.id
+                            models = p.models
+                            status = nil
+                        } label: {
+                            HStack {
+                                Image(systemName: p.id == settings.activeID ? "checkmark.circle.fill" : "circle")
+                                    .foregroundColor(p.id == settings.activeID ? .accentColor : .secondary)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(p.name).foregroundColor(.primary)
+                                    Text("\(p.model.isEmpty ? "未选模型" : p.model) · \(APIClient.normalize(p.baseURL))")
+                                        .font(.caption).foregroundColor(.secondary).lineLimit(1)
+                                }
+                            }
+                        }
+                    }
+                    .onDelete { offsets in
+                        for i in offsets { settings.deleteProvider(settings.providers[i]) }
+                        models = settings.savedModels
+                    }
+                    Button {
+                        _ = settings.addProvider()
+                        models = []
+                        status = nil
+                    } label: {
+                        Label("添加一套 sk", systemImage: "plus.circle")
+                    }
+                } header: {
+                    Text("服务商（可存多套）")
+                } footer: {
+                    Text("点一套就切换，聊天页右上角也能切。左滑可以删。下面编辑的是打勾的这一套。")
+                }
+
+                Section {
+                    TextField("给这一套起个名字，比如 DeepSeek", text: nameBinding)
+                } header: {
+                    Text("名字")
+                }
+
                 Section {
                     HStack {
                         Group {
@@ -1121,7 +1594,7 @@ struct SettingsView: View {
             if settings.model.trimmed.isEmpty, let first = list.first { settings.model = first }
             status = "拿到 \(list.count) 个模型"
         } catch {
-            status = "获取失败：" + error.localizedDescription
+            status = "获取失败：" + friendlyError(error)
         }
     }
 
@@ -1139,7 +1612,7 @@ struct SettingsView: View {
             }
             status = "✅ 能用，模型回复：" + String(reply.prefix(100))
         } catch {
-            status = "❌ " + error.localizedDescription
+            status = "❌ " + friendlyError(error)
         }
     }
 }
