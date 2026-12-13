@@ -22,6 +22,8 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.togetherWith
 import androidx.compose.animation.scaleOut
@@ -964,6 +966,114 @@ fun TypingDots() {
     }
 }
 
+
+// MARK: - Markdown 解析
+
+sealed interface MdBlock {
+    data class Heading(val level: Int, val text: String) : MdBlock
+    data class Paragraph(val text: String) : MdBlock
+    data class Bullet(val text: String) : MdBlock
+    data class Numbered(val num: String, val text: String) : MdBlock
+    data class Quote(val text: String) : MdBlock
+    data class Code(val text: String) : MdBlock
+    data class Table(val rows: List<List<String>>) : MdBlock
+    data object Divider : MdBlock
+}
+
+fun parseMarkdown(src: String): List<MdBlock> {
+    val blocks = mutableListOf<MdBlock>()
+    val lines = src.lines()
+    var i = 0
+    val para = StringBuilder()
+    fun flushPara() {
+        val t = para.toString().trim()
+        if (t.isNotEmpty()) blocks.add(MdBlock.Paragraph(t))
+        para.clear()
+    }
+    while (i < lines.size) {
+        val line = lines[i]
+        val trimmed = line.trim()
+        when {
+            trimmed.startsWith("```") -> {
+                flushPara()
+                val code = StringBuilder()
+                i++
+                while (i < lines.size && !lines[i].trim().startsWith("```")) {
+                    code.appendLine(lines[i]); i++
+                }
+                blocks.add(MdBlock.Code(code.toString().trimEnd()))
+            }
+            trimmed.isEmpty() -> flushPara()
+            trimmed.matches(Regex("#{1,6} .*")) -> {
+                flushPara()
+                val level = trimmed.takeWhile { it == '#' }.length
+                blocks.add(MdBlock.Heading(level, trimmed.drop(level).trim()))
+            }
+            trimmed.matches(Regex("(-{3,}|\\*{3,}|_{3,})")) -> {
+                flushPara(); blocks.add(MdBlock.Divider)
+            }
+            trimmed.startsWith("|") && i + 1 < lines.size &&
+                lines[i + 1].trim().matches(Regex("\\|[\\s:|-]+\\|")) -> {
+                flushPara()
+                fun cells(l: String) = l.trim().trim('|').split('|').map { it.trim() }
+                val rows = mutableListOf(cells(line))
+                i += 2
+                while (i < lines.size && lines[i].trim().startsWith("|")) {
+                    rows.add(cells(lines[i])); i++
+                }
+                blocks.add(MdBlock.Table(rows))
+                continue
+            }
+            trimmed.startsWith("> ") || trimmed == ">" -> {
+                flushPara()
+                blocks.add(MdBlock.Quote(trimmed.removePrefix(">").trim()))
+            }
+            trimmed.matches(Regex("[-*+] .*")) -> {
+                flushPara()
+                blocks.add(MdBlock.Bullet(trimmed.drop(2).trim()))
+            }
+            trimmed.matches(Regex("\\d+[.、)] .*")) -> {
+                flushPara()
+                val num = trimmed.takeWhile { it.isDigit() }
+                blocks.add(MdBlock.Numbered(num + ".", trimmed.drop(num.length + 1).trim()))
+            }
+            else -> {
+                if (para.isNotEmpty()) para.append("\n")
+                para.append(trimmed)
+            }
+        }
+        i++
+    }
+    flushPara()
+    return blocks
+}
+
+fun inlineMarkdown(src: String): AnnotatedString {
+    // 先处理链接 [文字](链接) -> 文字
+    val noLinks = src.replace(Regex("\\[([^\\]]+)\\]\\([^)]*\\)"), "$1")
+    return buildAnnotatedString {
+        var rest = noLinks
+        while (rest.isNotEmpty()) {
+            val bold = Regex("\\*\\*(.+?)\\*\\*").find(rest)
+            val code = Regex("`([^`]+)`").find(rest)
+            val italic = Regex("(?<!\\*)\\*([^*]+)\\*(?!\\*)").find(rest)
+            val candidates = listOfNotNull(
+                bold?.let { it to "bold" }, code?.let { it to "code" },
+                italic?.let { it to "italic" }
+            ).minByOrNull { it.first.range.first }
+            if (candidates == null) { append(rest); break }
+            val (m, kind) = candidates
+            append(rest.substring(0, m.range.first))
+            when (kind) {
+                "bold" -> withStyle(SpanStyle(fontWeight = FontWeight.Bold)) { append(m.groupValues[1]) }
+                "code" -> withStyle(SpanStyle(fontFamily = FontFamily.Monospace)) { append(m.groupValues[1]) }
+                else -> withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { append(m.groupValues[1]) }
+            }
+            rest = rest.substring(m.range.last + 1)
+        }
+    }
+}
+
 @Composable
 fun MarkdownText(text: String, color: Color = Color(0xFF1A1A1A)) {
     val blocks = remember(text) { parseMarkdown(text) }
@@ -1249,6 +1359,7 @@ fun AppRoot(store: Store) {
 
 // MARK: - 对话列表
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun ConversationListScreen(store: Store, onOpen: (String) -> Unit, onSettings: () -> Unit) {
     var renaming by remember { mutableStateOf<Conversation?>(null) }
@@ -2468,6 +2579,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
     var pickChatModel by remember { mutableStateOf(false) }
     var pickVideoModel by remember { mutableStateOf(false) }
     var pickVideoProvider by remember { mutableStateOf(false) }
+    var showHelp by remember { mutableStateOf(false) }
     var pickEffort by remember { mutableStateOf(false) }
 
     val effortLabels = listOf(
@@ -2723,7 +2835,6 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
         }
     }
 
-    var showHelp by remember { mutableStateOf(false) }
     if (showHelp) {
         AlertDialog(
             onDismissRequest = { showHelp = false },
