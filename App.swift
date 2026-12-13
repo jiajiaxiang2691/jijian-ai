@@ -1402,10 +1402,20 @@ struct ChatView: View {
                 }
                 .onReceive(NotificationCenter.default.publisher(
                     for: UIApplication.userDidTakeScreenshotNotification)) { _ in
-                    // 截图会让系统收起键盘，截完自动把键盘叫回来
+                    // 截图会让系统收起键盘：先主动失焦，截完再重新聚焦把键盘叫回来
                     let justLost = focusLostAt.map { Date().timeIntervalSince($0) < 2 } ?? false
                     if inputFocused || justLost {
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                        inputFocused = false
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                            inputFocused = true
+                        }
+                    }
+                }
+                .onReceive(NotificationCenter.default.publisher(
+                    for: UIApplication.didBecomeActiveNotification)) { _ in
+                    let justLost = focusLostAt.map { Date().timeIntervalSince($0) < 3 } ?? false
+                    if justLost && !inputFocused {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
                             inputFocused = true
                         }
                     }
@@ -1541,9 +1551,6 @@ struct ChatView: View {
                 }
             }
             HStack(alignment: .bottom, spacing: 8) {
-                if hasContent || streamTask != nil {
-                    plusMenu
-                }
                 TextField("发消息…", text: $input, axis: .vertical)
                     .focused($inputFocused)
                     .lineLimit(1...6)
