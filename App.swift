@@ -750,6 +750,9 @@ struct VideoBubble: View {
 @MainActor
 final class ChatStore: ObservableObject {
     @Published var conversations: [Conversation] = []
+    /// 正在生成的任务放在这里，退出聊天页面也不会断
+    @Published var streamTask: Task<Void, Never>?
+    var streamingConversationID: UUID?
 
     private let fileURL: URL = FileManager.default
         .urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -1316,7 +1319,13 @@ struct ChatView: View {
     @State private var showFileImporter = false
     @State private var loadingAttachments = false
     @State private var attachError: String?
-    @State private var streamTask: Task<Void, Never>?
+    private var streamTask: Task<Void, Never>? {
+        get { store.streamingConversationID == conversationID ? store.streamTask : nil }
+        nonmutating set {
+            store.streamTask = newValue
+            store.streamingConversationID = newValue == nil ? nil : conversationID
+        }
+    }
     @State private var errorText: String?
     @State private var showSettings = false
     @State private var lastUsage: (prompt: Int, completion: Int)?
@@ -2031,10 +2040,9 @@ struct MarkdownText: View {
     }
 }
 
-/// 等回复时的三点跳动动画（玻璃气泡里）
+/// 等回复时的三点波浪动画（玻璃气泡里）
 struct TypingDots: View {
-    @State private var phase = 0
-    private let timer = Timer.publish(every: 0.35, on: .main, in: .common).autoconnect()
+    @State private var up = false
     var body: some View {
         HStack(spacing: 5) {
             ForEach(0..<3, id: \.self) { i in
@@ -2043,16 +2051,17 @@ struct TypingDots: View {
                                                   Color(red: 0.1, green: 0.7, blue: 0.75)],
                                          startPoint: .top, endPoint: .bottom))
                     .frame(width: 8, height: 8)
-                    .offset(y: phase == i ? -4 : 0)
-                    .opacity(phase == i ? 1 : 0.45)
+                    .offset(y: up ? -5 : 2)
+                    .opacity(up ? 1 : 0.4)
+                    .animation(.easeInOut(duration: 0.55)
+                        .repeatForever(autoreverses: true)
+                        .delay(Double(i) * 0.18), value: up)
             }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 14)
         .glassSurface(cornerRadius: 20)
-        .onReceive(timer) { _ in
-            withAnimation(.easeInOut(duration: 0.3)) { phase = (phase + 1) % 3 }
-        }
+        .onAppear { up = true }
     }
 }
 
