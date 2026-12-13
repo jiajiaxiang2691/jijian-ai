@@ -1496,7 +1496,6 @@ struct ChatView: View {
                 .frame(width: 38, height: 38)
                 .glassSurface(cornerRadius: 19)
         }
-        .padding(.bottom, 2)
     }
 
     private var inputBar: some View {
@@ -1560,16 +1559,12 @@ struct ChatView: View {
                     .overlay(RoundedRectangle(cornerRadius: 22)
                         .stroke(Color.blue.opacity(inputFocused ? 0.45 : 0), lineWidth: 1.2))
                     .animation(.easeInOut(duration: 0.2), value: inputFocused)
-                if streamTask != nil {
-                    Button { streamTask?.cancel() } label: {
-                        Image(systemName: "stop.fill")
-                            .font(.system(size: 15, weight: .bold))
-                            .frame(width: 38, height: 38)
-                    }
-                    .glassButton()
-                    .clipShape(Circle())
-                    .padding(.bottom, 2)
-                } else if hasContent {
+                ZStack {
+                    plusMenu
+                        .opacity(streamTask == nil && !hasContent ? 1 : 0)
+                        .scaleEffect(streamTask == nil && !hasContent ? 1 : 0.4)
+                        .rotationEffect(.degrees(streamTask == nil && !hasContent ? 0 : 90))
+                        .allowsHitTesting(streamTask == nil && !hasContent)
                     Button { send() } label: {
                         Image(systemName: "arrow.up")
                             .font(.system(size: 16, weight: .bold))
@@ -1577,11 +1572,26 @@ struct ChatView: View {
                     }
                     .glassProminentButton()
                     .clipShape(Circle())
-                    .padding(.bottom, 2)
                     .disabled(loadingAttachments)
-                } else {
-                    plusMenu
+                    .opacity(streamTask == nil && hasContent ? 1 : 0)
+                    .scaleEffect(streamTask == nil && hasContent ? 1 : 0.4)
+                    .rotationEffect(.degrees(streamTask == nil && hasContent ? 0 : -90))
+                    .allowsHitTesting(streamTask == nil && hasContent)
+                    Button { streamTask?.cancel() } label: {
+                        Image(systemName: "stop.fill")
+                            .font(.system(size: 15, weight: .bold))
+                            .frame(width: 38, height: 38)
+                    }
+                    .glassButton()
+                    .clipShape(Circle())
+                    .opacity(streamTask != nil ? 1 : 0)
+                    .scaleEffect(streamTask != nil ? 1 : 0.4)
+                    .allowsHitTesting(streamTask != nil)
                 }
+                .frame(width: 38, height: 38)
+                .padding(.bottom, 2)
+                .animation(.spring(response: 0.36, dampingFraction: 0.72), value: hasContent)
+                .animation(.spring(response: 0.36, dampingFraction: 0.72), value: streamTask != nil)
             }
             .padding(.horizontal, 10)
             .animation(.spring(response: 0.32, dampingFraction: 0.82), value: hasContent)
