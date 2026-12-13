@@ -2715,37 +2715,6 @@ struct SettingsView: View {
                 }
 
                 Section {
-                    Picker("视频服务商", selection: videoProviderBinding) {
-                        Text("跟当前聊天同一套").tag(UUID?.none)
-                        ForEach(settings.providers) { p in
-                            Text(p.name).tag(UUID?.some(p.id))
-                        }
-                    }
-                    TextField("能生视频的模型名", text: videoModelBinding)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    if !models.isEmpty {
-                        NavigationLink("从列表选（\(models.count) 个）") {
-                            ModelPickerView(models: models, selected: $settings.videoModel)
-                        }
-                    }
-                } header: {
-                    Text("生视频") }
-
-                Section {
-                    Picker("图片服务商", selection: imageProviderBinding) {
-                        Text("跟当前聊天同一套").tag(UUID?.none)
-                        ForEach(settings.providers) { p in
-                            Text(p.name).tag(UUID?.some(p.id))
-                        }
-                    }
-                    TextField("能生图的模型名", text: imageModelBinding)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                } header: {
-                    Text("生图片") }
-
-                Section {
                     Button {
                         Task { await test() }
                     } label: {

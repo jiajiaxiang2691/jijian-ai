@@ -2917,57 +2917,6 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 }
             }
 
-            SectionCard("生视频") {
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .clickable { pickVideoProvider = true }
-                        .padding(vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("视频服务商", modifier = Modifier.weight(1f))
-                    Text(
-                        (if (store.videoProviderID == null) "跟当前聊天同一套"
-                        else store.videoProvider.name) + " ⌄",
-                        color = Color.Gray
-                    )
-                }
-                OutlinedTextField(
-                    value = store.videoProvider.videoModel ?: "",
-                    onValueChange = { v -> store.setVideoModel(v, store.videoProvider) },
-                    placeholder = { Text("能生视频的模型名") },
-                    singleLine = true, modifier = Modifier.fillMaxWidth()
-                )
-                if (models.isNotEmpty()) {
-                    TextButton(onClick = { pickVideoModel = true }) {
-                        Text("从列表选（${models.size} 个）›")
-                    }
-                }
-            }
-
-            SectionCard("生图片") {
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .clickable { pickImageProvider = true }
-                        .padding(vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("图片服务商", modifier = Modifier.weight(1f))
-                    Text(
-                        (if (store.imageProviderID == null) "跟当前聊天同一套"
-                        else store.imageProvider.name) + " ⌄",
-                        color = Color.Gray
-                    )
-                }
-                OutlinedTextField(
-                    value = store.imageProvider.imageModel ?: "",
-                    onValueChange = { v -> store.setImageModel(v, store.imageProvider) },
-                    placeholder = { Text("能生图的模型名") },
-                    singleLine = true, modifier = Modifier.fillMaxWidth()
-                )
-            }
-
             SectionCard("连接") {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     TextButton(
@@ -3059,7 +3008,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 TextButton(onClick = { showHelp = true }) { Text("📖 说明") }
                 Row(Modifier.fillMaxWidth()) {
                     Text("版本", modifier = Modifier.weight(1f))
-                    Text("1.6.26", color = Color.Gray)
+                    Text("1.6.27", color = Color.Gray)
                 }
             }
             Spacer(Modifier.height(24.dp))
