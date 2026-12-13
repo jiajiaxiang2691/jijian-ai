@@ -196,11 +196,14 @@ final class AppSettings: ObservableObject {
     @Published var systemPrompt: String { didSet { d.set(systemPrompt, forKey: "systemPrompt") } }
     @Published var useTemperature: Bool { didSet { d.set(useTemperature, forKey: "useTemperature") } }
     @Published var temperature: Double { didSet { d.set(temperature, forKey: "temperature") } }
+    /// 思考强度：auto=不发参数 / none=不思考 / low / medium / high / max
+    @Published var reasoningEffort: String { didSet { d.set(reasoningEffort, forKey: "reasoningEffort") } }
 
     init() {
         systemPrompt = d.string(forKey: "systemPrompt") ?? ""
         useTemperature = d.bool(forKey: "useTemperature")
         temperature = (d.object(forKey: "temperature") as? Double) ?? 0.7
+        reasoningEffort = d.string(forKey: "reasoningEffort") ?? "auto"
         if let data = d.data(forKey: "providers"),
            let list = try? JSONDecoder().decode([Provider].self, from: data), !list.isEmpty {
             providers = list
@@ -380,7 +383,7 @@ struct APIClient {
         return arr.compactMap { $0["id"] as? String }.sorted()
     }
 
-    func stream(model: String, messages: [[String: Any]], temperature: Double?) -> AsyncThrowingStream<StreamEvent, Error> {
+    func stream(model: String, messages: [[String: Any]], temperature: Double?, reasoningEffort: String = "auto") -> AsyncThrowingStream<StreamEvent, Error> {
         let client = self
         return AsyncThrowingStream { continuation in
             let task = Task {
@@ -389,6 +392,21 @@ struct APIClient {
                     r.setValue("text/event-stream", forHTTPHeaderField: "Accept")
                     var body: [String: Any] = ["model": model, "messages": messages, "stream": true, "stream_options": ["include_usage": true]]
                     if let t = temperature { body["temperature"] = t }
+                    switch reasoningEffort {
+                    case "none":
+                        body["reasoning_effort"] = "none"
+                        body["enable_thinking"] = false
+                        body["thinking"] = ["type": "disabled"]
+                    case "low", "medium", "high":
+                        body["reasoning_effort"] = reasoningEffort
+                        body["enable_thinking"] = true
+                    case "max":
+                        body["reasoning_effort"] = "high"
+                        body["enable_thinking"] = true
+                        body["thinking"] = ["type": "enabled", "budget_tokens": 32768]
+                    default:
+                        break
+                    }
                     r.httpBody = try JSONSerialization.data(withJSONObject: body)
 
                     let (bytes, resp) = try await URLSession.shared.bytes(for: r)
@@ -1655,7 +1673,8 @@ struct ChatView: View {
 
         streamTask = Task {
             do {
-                for try await ev in client.stream(model: model, messages: history, temperature: temp) {
+                for try await ev in client.stream(model: model, messages: history, temperature: temp,
+                                                  reasoningEffort: settings.reasoningEffort) {
                     switch ev {
                     case .content(let s):
                         updateMessage(replyID) { $0.content += s }
@@ -1970,6 +1989,14 @@ struct SettingsView: View {
                         }
                         TextEditor(text: $settings.systemPrompt)
                             .frame(minHeight: 80)
+                    }
+                    Picker("思考强度", selection: $settings.reasoningEffort) {
+                        Text("自动（模型默认）").tag("auto")
+                        Text("不思考（最快）").tag("none")
+                        Text("低").tag("low")
+                        Text("中").tag("medium")
+                        Text("高").tag("high")
+                        Text("拉满").tag("max")
                     }
                     Toggle("自定义温度", isOn: $settings.useTemperature)
                     if settings.useTemperature {
