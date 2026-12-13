@@ -10,6 +10,64 @@ import Compression
 import AVKit
 import Photos
 
+// MARK: - Liquid Glass styling
+
+struct AppBackdrop: View {
+    @Environment(\.colorScheme) private var scheme
+    var body: some View {
+        ZStack {
+            (scheme == .dark ? Color(red: 0.05, green: 0.06, blue: 0.11)
+                             : Color(red: 0.93, green: 0.95, blue: 0.99))
+            Circle().fill(Color.blue.opacity(scheme == .dark ? 0.35 : 0.28))
+                .frame(width: 420, height: 420).blur(radius: 90)
+                .offset(x: -150, y: -260)
+            Circle().fill(Color.teal.opacity(scheme == .dark ? 0.30 : 0.25))
+                .frame(width: 380, height: 380).blur(radius: 90)
+                .offset(x: 170, y: 300)
+            Circle().fill(Color.purple.opacity(scheme == .dark ? 0.25 : 0.18))
+                .frame(width: 300, height: 300).blur(radius: 100)
+                .offset(x: 140, y: -60)
+        }
+        .ignoresSafeArea()
+    }
+}
+
+extension View {
+    /// 液态玻璃：iOS 26 用系统 glassEffect，老系统用毛玻璃材质
+    @ViewBuilder
+    func glassSurface(cornerRadius: CGFloat = 18, tint: Color? = nil) -> some View {
+        if #available(iOS 26.0, *) {
+            if let tint {
+                self.glassEffect(.regular.tint(tint), in: .rect(cornerRadius: cornerRadius))
+            } else {
+                self.glassEffect(.regular, in: .rect(cornerRadius: cornerRadius))
+            }
+        } else {
+            self.background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: cornerRadius))
+                .overlay(RoundedRectangle(cornerRadius: cornerRadius)
+                    .stroke(Color.white.opacity(0.25), lineWidth: 0.5))
+        }
+    }
+
+    @ViewBuilder
+    func glassButton() -> some View {
+        if #available(iOS 26.0, *) {
+            self.buttonStyle(.glass)
+        } else {
+            self.buttonStyle(.bordered)
+        }
+    }
+
+    @ViewBuilder
+    func glassProminentButton() -> some View {
+        if #available(iOS 26.0, *) {
+            self.buttonStyle(.glassProminent)
+        } else {
+            self.buttonStyle(.borderedProminent)
+        }
+    }
+}
+
 // MARK: - App
 
 @main
@@ -522,12 +580,12 @@ struct VideoBubble: View {
                     Label(saved ? "已存相册" : "存到相册", systemImage: saved ? "checkmark.circle.fill" : "square.and.arrow.down")
                         .font(.caption)
                 }
-                .buttonStyle(.bordered)
+                .glassButton()
                 .controlSize(.small)
                 ShareLink(item: VideoFiles.url(fileName)) {
                     Label("分享", systemImage: "square.and.arrow.up").font(.caption)
                 }
-                .buttonStyle(.bordered)
+                .glassButton()
                 .controlSize(.small)
             }
             if let e = saveError {
@@ -959,9 +1017,7 @@ struct AttachmentChip: View {
         }
         .padding(6)
         .frame(maxWidth: 240, alignment: .leading)
-        .background(Color(.tertiarySystemBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color(.separator), lineWidth: 0.5))
+        .glassSurface(cornerRadius: 14)
     }
 }
 
@@ -1019,7 +1075,10 @@ struct ContentView: View {
                     }
                 }
                 .onDelete { store.delete(at: $0) }
+                .listRowBackground(Color.clear)
             }
+            .scrollContentBackground(.hidden)
+            .background { AppBackdrop() }
             .overlay {
                 if store.conversations.isEmpty {
                     VStack(spacing: 12) {
@@ -1120,8 +1179,7 @@ struct ChatView: View {
                                     .buttonStyle(.bordered)
                             }
                             .padding(12)
-                            .background(Color.red.opacity(0.08))
-                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                            .glassSurface(cornerRadius: 16, tint: Color.red.opacity(0.25))
                         }
                         Color.clear.frame(height: 1).id("bottom")
                     }
@@ -1136,9 +1194,9 @@ struct ChatView: View {
                 }
                 .onAppear { proxy.scrollTo("bottom", anchor: .bottom) }
             }
-            Divider()
             inputBar
         }
+        .background { AppBackdrop() }
         .navigationTitle(conversation?.title ?? "对话")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -1284,24 +1342,35 @@ struct ChatView: View {
                               systemImage: videoMode ? "checkmark.circle.fill" : "video")
                     }
                 } label: {
-                    Image(systemName: "plus.circle")
-                        .font(.system(size: 26))
-                        .padding(.bottom, 4)
+                    Image(systemName: "plus")
+                        .font(.system(size: 17, weight: .semibold))
+                        .frame(width: 38, height: 38)
+                        .glassSurface(cornerRadius: 19)
                 }
+                .padding(.bottom, 2)
                 TextField(videoMode ? "描述你要的视频…" : "发消息…", text: $input, axis: .vertical)
                     .lineLimit(1...6)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(Color(.secondarySystemBackground))
-                    .clipShape(RoundedRectangle(cornerRadius: 18))
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .glassSurface(cornerRadius: 22)
                 if streamTask != nil {
                     Button { streamTask?.cancel() } label: {
-                        Image(systemName: "stop.circle.fill").font(.system(size: 32))
+                        Image(systemName: "stop.fill")
+                            .font(.system(size: 15, weight: .bold))
+                            .frame(width: 38, height: 38)
                     }
+                    .glassButton()
+                    .clipShape(Circle())
+                    .padding(.bottom, 2)
                 } else {
                     Button { send() } label: {
-                        Image(systemName: "arrow.up.circle.fill").font(.system(size: 32))
+                        Image(systemName: "arrow.up")
+                            .font(.system(size: 16, weight: .bold))
+                            .frame(width: 38, height: 38)
                     }
+                    .glassProminentButton()
+                    .clipShape(Circle())
+                    .padding(.bottom, 2)
                     .disabled(videoMode ? input.trimmed.isEmpty : ((input.trimmed.isEmpty && images.isEmpty && pendingAttachments.isEmpty) || loadingAttachments))
                 }
             }
@@ -1619,12 +1688,24 @@ struct MessageRow: View {
                     }
                 }
                 if !message.content.isEmpty {
-                    Text(Self.render(message.content))
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 9)
-                        .foregroundColor(isUser ? .white : .primary)
-                        .background(isUser ? Color.accentColor : Color(.secondarySystemBackground))
-                        .clipShape(RoundedRectangle(cornerRadius: 16))
+                    Group {
+                        if isUser {
+                            Text(Self.render(message.content))
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 10)
+                                .foregroundColor(.white)
+                                .background(LinearGradient(colors: [Color(red: 0.25, green: 0.5, blue: 1.0),
+                                                                    Color(red: 0.1, green: 0.7, blue: 0.75)],
+                                                           startPoint: .topLeading, endPoint: .bottomTrailing),
+                                            in: RoundedRectangle(cornerRadius: 20))
+                        } else {
+                            Text(Self.render(message.content))
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 10)
+                                .foregroundColor(.primary)
+                                .glassSurface(cornerRadius: 20)
+                        }
+                    }
                         .contextMenu {
                             Button {
                                 UIPasteboard.general.string = message.content
@@ -1641,7 +1722,7 @@ struct MessageRow: View {
                     Button { cont() } label: {
                         Label("接着写", systemImage: "arrow.turn.down.right").font(.caption)
                     }
-                    .buttonStyle(.bordered)
+                    .glassButton()
                     .controlSize(.small)
                 }
             }
@@ -1854,6 +1935,8 @@ struct SettingsView: View {
                     }
                 }
             }
+            .scrollContentBackground(.hidden)
+            .background { AppBackdrop() }
             .navigationTitle("设置")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
