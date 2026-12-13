@@ -22,6 +22,13 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.togetherWith
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.tween
@@ -1819,9 +1826,9 @@ if (messages.isEmpty()) {
 Column(
 Modifier
 .fillMaxWidth()
-.weight(1f)
-.padding(top = 80.dp),
-horizontalAlignment = Alignment.CenterHorizontally
+.weight(1f),
+horizontalAlignment = Alignment.CenterHorizontally,
+verticalArrangement = Arrangement.Center
 ) {
 Text("有什么想问的？", fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
 Spacer(Modifier.height(8.dp))
@@ -1840,6 +1847,7 @@ contentPadding = PaddingValues(14.dp),
 verticalArrangement = Arrangement.spacedBy(14.dp)
 ) {
 items(messages, key = { it.id}) { m ->
+Box(Modifier.animateItem()) {
 val isLast = m.id == messages.lastOrNull()?.id
 val canContinue = m.role == "assistant" && isLast && streamJob == null &&
 m.content.isNotEmpty() && lastFinish!= "stop" && lastFinish!= "end_turn"
@@ -1853,6 +1861,7 @@ generate(continueFrom = m.id)
 }
 } else null
 )
+}
 }
 if (errorText!= null) {
 item(key = "error") {
@@ -1878,10 +1887,6 @@ OutlinedButton(onClick = { retryLast()}) { Text("重试")}
 
 // 输入区
 Column(Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
-if (usageText.isNotEmpty()) {
-Text(usageText, fontSize = 11.sp, color = Color.Gray)
-Spacer(Modifier.height(4.dp))
-}
 if (loadingAttachments) {
 Row(verticalAlignment = Alignment.CenterVertically) {
 CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
@@ -1943,15 +1948,9 @@ images = images.filterIndexed { idx, _ -> idx!= i}
 }
 Spacer(Modifier.height(6.dp))
 }
-Row(verticalAlignment = Alignment.Bottom) {
-Text(
-"＋", fontSize = 20.sp, color = Color(0xFF2563EB),
-modifier = Modifier
-.glass(19)
-.clickable { showPlusMenu = true}
-.padding(horizontal = 12.dp, vertical = 8.dp)
-)
-Spacer(Modifier.width(8.dp))
+Row(verticalAlignment = Alignment.Bottom, modifier = Modifier.animateContentSize()) {
+val hasContent = input.trimmed().isNotEmpty() || images.isNotEmpty() ||
+pendingAttachments.isNotEmpty()
 OutlinedTextField(
 value = input,
 onValueChange = { input = it},
@@ -1963,7 +1962,20 @@ shape = RoundedCornerShape(22.dp),
 maxLines = 6
 )
 Spacer(Modifier.width(8.dp))
-if (streamJob!= null) {
+AnimatedContent(
+targetState = when {
+streamJob != null -> "stop"
+hasContent -> "send"
+else -> "plus"
+},
+transitionSpec = {
+(scaleIn(initialScale = 0.4f) + fadeIn()) togetherWith
+(scaleOut(targetScale = 0.4f) + fadeOut())
+},
+label = "action"
+) { state ->
+when (state) {
+"stop" -> {
 Text(
 "■", fontSize = 16.sp,
 modifier = Modifier
@@ -1971,9 +1983,8 @@ modifier = Modifier
 .clickable { streamJob?.cancel()}
 .padding(horizontal = 13.dp, vertical = 10.dp)
 )
-} else {
-val canSend = (input.trimmed().isNotEmpty() || images.isNotEmpty() ||
-pendingAttachments.isNotEmpty()) &&!loadingAttachments
+} "send" -> {
+val canSend = !loadingAttachments
 Text(
 "↑", fontSize = 18.sp, fontWeight = FontWeight.Bold,
 color = if (canSend) Color.White else Color.Gray,
@@ -1987,6 +1998,16 @@ CircleShape
 .clickable(enabled = canSend) { send()}
 .padding(horizontal = 14.dp, vertical = 9.dp)
 )
+} else -> {
+Text(
+"＋", fontSize = 20.sp, color = Color(0xFF2563EB),
+modifier = Modifier
+.glass(19)
+.clickable { showPlusMenu = true}
+.padding(horizontal = 12.dp, vertical = 8.dp)
+)
+}
+}
 }
 }
 }
@@ -2695,7 +2716,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 TextButton(onClick = { showHelp = true }) { Text("📖 说明") }
                 Row(Modifier.fillMaxWidth()) {
                     Text("版本", modifier = Modifier.weight(1f))
-                    Text("1.6.13", color = Color.Gray)
+                    Text("1.6.22", color = Color.Gray)
                 }
             }
             Spacer(Modifier.height(24.dp))
