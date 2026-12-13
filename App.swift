@@ -1454,13 +1454,6 @@ struct ChatView: View {
 
     private var inputBar: some View {
         VStack(spacing: 6) {
-            if !usageText.isEmpty {
-                Text(usageText)
-                    .font(.caption2)
-                    .foregroundColor(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 12)
-            }
             if loadingAttachments {
                 HStack(spacing: 8) {
                     ProgressView()
