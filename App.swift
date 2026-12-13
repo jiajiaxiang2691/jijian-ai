@@ -1352,6 +1352,7 @@ struct ChatView: View {
                                 onContinue: continueAction(for: m, last: msgs.last?.id),
                                 onDelete: { deleteMessage(m.id) }
                             )
+                            .equatable()
                             .id(m.id)
                         }
                         if let e = errorText {
@@ -1826,14 +1827,28 @@ struct ChatView: View {
         let temp: Double? = nil
 
         streamTask = Task {
+            var pendingContent = ""
+            var pendingReasoning = ""
+            var lastFlush = Date.distantPast
+            func flush(force: Bool = false) {
+                guard force || Date().timeIntervalSince(lastFlush) > 0.12 else { return }
+                guard !pendingContent.isEmpty || !pendingReasoning.isEmpty else { return }
+                let c = pendingContent, r = pendingReasoning
+                pendingContent = ""; pendingReasoning = ""
+                lastFlush = Date()
+                updateMessage(replyID) { m in
+                    if !c.isEmpty { m.content += c }
+                    if !r.isEmpty { m.reasoning = (m.reasoning ?? "") + r }
+                }
+            }
             do {
                 for try await ev in client.stream(model: model, messages: history, temperature: temp,
                                                   reasoningEffort: settings.reasoningEffort) {
                     switch ev {
                     case .content(let s):
-                        updateMessage(replyID) { $0.content += s }
+                        pendingContent += s; flush()
                     case .reasoning(let s):
-                        updateMessage(replyID) { $0.reasoning = ($0.reasoning ?? "") + s }
+                        pendingReasoning += s; flush()
                     case .usage(let pt, let ct):
                         lastUsage = (pt, ct)
                     case .finish(let f):
@@ -1845,6 +1860,7 @@ struct ChatView: View {
             } catch {
                 errorText = friendlyError(error)
             }
+            flush(force: true)
             if let i = store.index(of: conversationID),
                let j = store.conversations[i].messages.firstIndex(where: { $0.id == replyID }) {
                 let m = store.conversations[i].messages[j]
@@ -2015,7 +2031,10 @@ struct MarkdownText: View {
     }
 }
 
-struct MessageRow: View {
+struct MessageRow: View, Equatable {
+    static func == (a: MessageRow, b: MessageRow) -> Bool {
+        a.message == b.message && a.isStreaming == b.isStreaming
+    }
     let message: ChatMessage
     let isStreaming: Bool
     let onRegenerate: (() -> Void)?
