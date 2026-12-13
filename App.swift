@@ -1440,31 +1440,38 @@ struct ChatView: View {
                 }
             }
             if videoMode {
-                HStack(spacing: 8) {
-                    Label("生成视频", systemImage: "video.fill").font(.caption).foregroundColor(.accentColor)
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Label("生成视频", systemImage: "video.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundColor(.accentColor)
+                        Spacer()
+                        Button { videoMode = false } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 20))
+                                .foregroundColor(.secondary)
+                        }
+                    }
                     Picker("比例", selection: $videoSize) {
                         Text("竖屏 9:16").tag("720x1280")
                         Text("横屏 16:9").tag("1280x720")
                         Text("方形 1:1").tag("1024x1024")
                     }
-                    .pickerStyle(.menu).font(.caption)
+                    .pickerStyle(.segmented)
                     Picker("时长", selection: $videoSeconds) {
                         Text("5 秒").tag(5)
                         Text("10 秒").tag(10)
                         Text("15 秒").tag(15)
                     }
-                    .pickerStyle(.menu).font(.caption)
-                    Spacer()
-                    Button { videoMode = false } label: { Image(systemName: "xmark.circle.fill") }
-                        .foregroundColor(.secondary)
+                    .pickerStyle(.segmented)
+                    Text(settings.videoModel.trimmed.isEmpty
+                         ? "没指定生视频模型，发送时会自动识别这套 sk 里能生视频的模型"
+                         : "模型：\(settings.videoModel)\(images.isEmpty ? "" : " · 已附图，将作首帧")")
+                        .font(.caption).foregroundColor(.secondary)
                 }
-                .padding(.horizontal, 12)
-                Text(settings.videoModel.trimmed.isEmpty
-                     ? "没指定生视频模型，发送时会自动识别这套 sk 里能生视频的模型"
-                     : "模型：\(settings.videoModel)\(images.isEmpty ? "" : " · 已附图，将作首帧")")
-                    .font(.caption2).foregroundColor(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 12)
+                .padding(14)
+                .glassSurface(cornerRadius: 20)
+                .padding(.horizontal, 10)
             }
             HStack(alignment: .bottom, spacing: 8) {
                 Menu {
