@@ -33,6 +33,15 @@ struct AppBackdrop: View {
 }
 
 extension View {
+    @ViewBuilder
+    func symbolReplaceTransition() -> some View {
+        if #available(iOS 17.0, *) {
+            self.contentTransition(.symbolEffect(.replace))
+        } else {
+            self
+        }
+    }
+
     @ViewBuilder func bottomAnchored() -> some View {
         if #available(iOS 17.0, *) {
             self.defaultScrollAnchor(.bottom)
@@ -1578,7 +1587,7 @@ struct ChatView: View {
                                 .opacity(hasContent && streamTask == nil ? 1 : 0)
                         }
                         .glassSurface(cornerRadius: 19)
-                        .contentTransition(.symbolEffect(.replace))
+                        .symbolReplaceTransition()
                 }
                 .buttonStyle(.plain)
                 .disabled(loadingAttachments && hasContent)
