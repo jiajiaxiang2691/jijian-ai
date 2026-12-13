@@ -2643,6 +2643,7 @@ TextButton(onClick = { showProviderMenu = false}) { Text("取消")}
 
 // MARK: - 消息行
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun MessageRow(message: ChatMessage, isStreaming: Boolean, onContinue: (() -> Unit)?) {
     val isUser = message.role == "user"
@@ -3330,7 +3331,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 TextButton(onClick = { showHelp = true }) { Text("说明") }
                 Row(Modifier.fillMaxWidth()) {
                     Text("版本", modifier = Modifier.weight(1f))
-                    Text("1.6.35", color = Color.Gray)
+                    Text("1.6.36", color = Color.Gray)
                 }
             }
             Spacer(Modifier.height(24.dp))
