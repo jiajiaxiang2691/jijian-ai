@@ -24,6 +24,7 @@ jobs:
           cp app-build.gradle.kts android/app/build.gradle.kts
           cp AndroidManifest.xml android/app/src/main/AndroidManifest.xml
           cp MainActivity.kt android/app/src/main/java/com/jiajiaxiang/skchat/MainActivity.kt
+          printf 'android.useAndroidX=true\nandroid.suppressUnsupportedCompileSdk=35\norg.gradle.jvmargs=-Xmx2g\n' > android/gradle.properties
           cat > android/app/src/main/res/xml/file_paths.xml <<'EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <paths>
