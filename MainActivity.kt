@@ -71,11 +71,20 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.foundation.isSystemInDarkTheme
+import android.provider.MediaStore
+import android.content.ContentValues
+import java.util.zip.ZipInputStream
+import java.util.zip.InflaterInputStream
+import java.io.ByteArrayInputStream
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -992,12 +1001,15 @@ val UserGradient = Brush.linearGradient(
     start = Offset(0f, 0f), end = Offset(600f, 600f)
 )
 
+var AppDarkMode = false
+
 @Composable
 fun AppBackdrop(content: @Composable () -> Unit) {
+    AppDarkMode = isSystemInDarkTheme()
     Box(
         Modifier
             .fillMaxSize()
-            .background(Color(0xFFEDF2FD))
+            .background(if (AppDarkMode) Color(0xFF0E1420) else Color(0xFFEDF2FD))
     ) {
         Box(
             Modifier
@@ -1033,8 +1045,15 @@ fun AppBackdrop(content: @Composable () -> Unit) {
 }
 
 fun Modifier.glass(corner: Int = 20): Modifier = this
-    .background(Color.White.copy(alpha = 0.55f), RoundedCornerShape(corner.dp))
-    .border(0.5.dp, Color.White.copy(alpha = 0.7f), RoundedCornerShape(corner.dp))
+    .background(
+        if (AppDarkMode) Color.White.copy(alpha = 0.12f) else Color.White.copy(alpha = 0.55f),
+        RoundedCornerShape(corner.dp)
+    )
+    .border(
+        0.5.dp,
+        if (AppDarkMode) Color.White.copy(alpha = 0.25f) else Color.White.copy(alpha = 0.7f),
+        RoundedCornerShape(corner.dp)
+    )
 
 @Composable
 fun TypingDots() {
@@ -1219,7 +1238,7 @@ fun inlineMarkdown(src: String): AnnotatedString {
 }
 
 @Composable
-fun MarkdownText(text: String, color: Color = Color(0xFF1A1A1A)) {
+fun MarkdownText(text: String, color: Color = if (AppDarkMode) Color(0xFFF2F2F2) else Color(0xFF1A1A1A)) {
     val blocks = remember(text) { parseMarkdown(text) }
     SelectionContainer {
         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1347,11 +1366,19 @@ object AttachmentLoader {
     fun loadFile(ctx: Context, uri: Uri): Attachment {
         val name = displayName(ctx, uri)
         val ext = name.substringAfterLast('.', "").lowercase()
-        if (ext == "pdf") {
-            throw APIError("$name：安卓版暂时读不了 PDF。可以截图当图片发，或者在电脑上把文字复制成 .txt 再发")
+        if (ext in listOf("doc", "xls", "ppt", "pages", "numbers", "key")) {
+            throw APIError("$name：老格式读不了。另存为 docx/xlsx/pptx 或 PDF 再发")
         }
-        if (ext in listOf("docx", "xlsx", "pptx", "doc", "xls", "ppt", "pages", "numbers", "key")) {
-            throw APIError("$name：安卓版暂时读不了 Office 文件。导出成 PDF 截图、或者复制文字成 .txt 再发")
+        if (ext == "pdf" || ext in listOf("docx", "xlsx", "pptx")) {
+            val size0 = fileSize(ctx, uri)
+            if (size0 > 20_000_000) throw APIError("$name 太大了（超过 20MB）")
+            val bytes0 = ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                ?: throw APIError("文件读不出来：$name")
+            val text0 = if (ext == "pdf") extractPdfText(bytes0) else extractOfficeText(bytes0, ext)
+            if (text0.trimmed().isEmpty()) {
+                throw APIError("$name：没读到文字，可能是扫描件或图片版。可以截图当图片发")
+            }
+            return Attachment(name = name, kind = "file", text = clip(text0))
         }
         if (ext in listOf("zip", "rar", "7z")) {
             throw APIError("$name：压缩包读不了，解压后把里面的文本文件发过来")
@@ -1383,6 +1410,84 @@ object AttachmentLoader {
         } else text
         return Attachment(name = name, kind = "file", text = clip(finalText))
     }
+
+    fun extractOfficeText(bytes: ByteArray, ext: String): String {
+        val parts = mutableListOf<String>()
+        ZipInputStream(ByteArrayInputStream(bytes)).use { zip ->
+            var entry = zip.nextEntry
+            while (entry != null) {
+                val n = entry.name
+                val want = when (ext) {
+                    "docx" -> n == "word/document.xml"
+                    "xlsx" -> n == "xl/sharedStrings.xml" || n.startsWith("xl/worksheets/")
+                    else -> n.startsWith("ppt/slides/slide")
+                }
+                if (want) {
+                    val xml = String(zip.readBytes(), Charsets.UTF_8)
+                    val tag = if (ext == "pptx") "a:t" else if (ext == "docx") "w:t" else "t"
+                    val re = Regex("<" + tag + "(\\s[^>]*)?>([^<]*)</" + tag + ">")
+                    val texts = re.findAll(xml).map { unescapeXml(it.groupValues[2]) }.toList()
+                    if (texts.isNotEmpty()) {
+                        parts.add(if (ext == "docx") texts.joinToString("") else texts.joinToString(" "))
+                    }
+                }
+                entry = zip.nextEntry
+            }
+        }
+        return parts.joinToString("\n")
+    }
+
+    fun unescapeXml(s: String): String = s
+        .replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"")
+        .replace("&apos;", "'").replace("&amp;", "&")
+
+    fun extractPdfText(bytes: ByteArray): String {
+        val out = StringBuilder()
+        var i = 0
+        val marker = "stream".toByteArray()
+        while (i < bytes.size - 6) {
+            val idx = indexOfBytes(bytes, marker, i)
+            if (idx < 0) break
+            var start = idx + 6
+            if (start < bytes.size && bytes[start] == '\r'.code.toByte()) start++
+            if (start < bytes.size && bytes[start] == '\n'.code.toByte()) start++
+            val end = indexOfBytes(bytes, "endstream".toByteArray(), start)
+            if (end < 0) break
+            val chunk = bytes.copyOfRange(start, end)
+            val inflated = try {
+                InflaterInputStream(ByteArrayInputStream(chunk)).readBytes()
+            } catch (e: Exception) {
+                chunk
+            }
+            val content = String(inflated, Charsets.ISO_8859_1)
+            for (m in Regex("\\((?:\\\\.|[^\\\\()])*\\)\\s*Tj").findAll(content)) {
+                out.append(unescapePdf(m.value.substring(1, m.value.lastIndexOf(')')))).append("\n")
+            }
+            for (m in Regex("\\[((?:\\((?:\\\\.|[^\\\\()])*\\)|[^\\]])*)\\]\\s*TJ").findAll(content)) {
+                for (sm in Regex("\\((?:\\\\.|[^\\\\()])*\\)").findAll(m.groupValues[1])) {
+                    out.append(unescapePdf(sm.value.substring(1, sm.value.length - 1)))
+                }
+                out.append("\n")
+            }
+            i = end + 9
+        }
+        return out.toString()
+    }
+
+    fun indexOfBytes(hay: ByteArray, needle: ByteArray, from: Int): Int {
+        var i = from
+        while (i <= hay.size - needle.size) {
+            var ok = true
+            for (j in needle.indices) if (hay[i + j] != needle[j]) { ok = false; break }
+            if (ok) return i
+            i++
+        }
+        return -1
+    }
+
+    fun unescapePdf(s: String): String = s
+        .replace("\\\\(", "(").replace("\\\\)", ")").replace("\\\\n", "\n")
+        .replace("\\\\r", "").replace("\\\\\\\\", "\\")
 
     /** 视频：截最多 8 帧 + 原文件存 App 内（可点开播放） */
     fun loadVideo(ctx: Context, uri: Uri): Attachment {
@@ -1448,7 +1553,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         val store = Store(applicationContext)
         setContent {
-            MaterialTheme(colorScheme = lightColorScheme()) {
+            MaterialTheme(colorScheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()) {
                 AppRoot(store)
             }
         }
@@ -1626,7 +1731,7 @@ fun ConversationListScreen(store: Store, onOpen: (String) -> Unit, onSettings: (
     }
 }
 
-const val HELP_TEXT = "【第一次使用】\n点右上角齿轮进设置 → 添加服务商，填名字、sk（API Key）、接口地址，保存。再选聊天模型：点「获取模型列表」从列表里选，或手填模型名。回到聊天页就能聊了。\n\n【服务商】\n可以存多套 sk。设置里点一套就切换，聊天页右上角也能切。点铅笔编辑名字、sk 和接口地址，左滑（安卓点删除）可以删。接口地址填中转站域名就行，App 会自动补全。\n\n【聊天】\n回复是流式的，思考过程可以点开看。长按文字可以选中复制，自己发的也能选。退出聊天页面不会中断回复，回来就能看到。\n\n【发图片、视频、文件】\n点输入框左边的 + ：发照片让 AI 看图；发视频会截取画面给 AI 看，自己发的视频点开能播放；发文件可以读文本、PDF、Word、Excel、PPT 里的文字（安卓暂时只能读文本类文件）。\n\n【生成视频】\n不用点按钮，直接在聊天里打字说「生成一个视频：海边日落」，就按你这句话生成。想指定规格写在话里，比如「横屏，15 秒」，不写默认竖屏 10 秒。附一张图再说生成视频，那张图会作首帧。生成好的视频在聊天里点开播放，可以保存和分享。\n\n【生视频用哪套 sk】\n聊天和生视频可以用不同的服务商：设置 → 生视频 → 选视频服务商，再填那套里能生视频的模型，留空会自动识别。没有可用视频模型时，App 会直接回复「没有可用的视频模型」。注意：聊天模型（比如 gpt 系列）不能生视频，得是 sora、veo、kling、seedance 这类名字带 video 的模型。\n\n【系统提示词】\n设置 → 高级里填，比如「回我问题的时候记得叫我大王」。这是最高优先级指令，每一轮都会提醒模型遵守。\n\n【思考强度】\n自动：模型自己决定；不思考：最快；低/中/高：想得越久答得越细；拉满：想最久。模型不一定都认这个设置，不认就没效果。\n\n【对话管理】\n左上角返回对话列表，新建对话在列表页。长按对话可以改名、删除。打开旧对话会自动停在最新消息。\n\n【报错怎么办】\nApp 会把错误说成人话：sk 不对、余额不足、地址或模型名写错、太频繁、服务器忙、网络断开（开了代理时先关代理或把接口域名设直连试试）。\n\n【反馈与分享】\n设置 → 关于：点「反馈」提交问题，写清怎么复现；点「分享」把下载链接发给朋友。朋友下载后自签安装（免费签名 7 天，到期重签，数据不丢）。"
+const val HELP_TEXT = "【第一次使用】\n点右上角齿轮进设置 → 添加服务商，填名字、sk（API Key）、接口地址，保存。再选聊天模型：点「获取模型列表」从列表里选，或手填模型名。回到聊天页就能聊了。\n\n【服务商】\n可以存多套 sk。设置里点一套就切换，聊天页右上角也能切。点铅笔编辑名字、sk 和接口地址，左滑（安卓点删除）可以删。接口地址填中转站域名就行，App 会自动补全。\n\n【聊天】\n回复是流式的，思考过程可以点开看。长按文字可以选中复制，自己发的也能选。退出聊天页面不会中断回复，回来就能看到。\n\n【发图片、视频、文件】\n点输入框左边的 + ：发照片让 AI 看图；发视频会截取画面给 AI 看，自己发的视频点开能播放；发文件可以读文本、PDF、Word、Excel、PPT 里的文字。\n\n【生成视频】\n不用点按钮，直接在聊天里打字说「生成一个视频：海边日落」，就按你这句话生成。想指定规格写在话里，比如「横屏，15 秒」，不写默认竖屏 10 秒。附一张图再说生成视频，那张图会作首帧。生成好的视频在聊天里点开播放，可以保存和分享。\n\n【生视频用哪套 sk】\n聊天和生视频可以用不同的服务商：App 会自动在所有服务商里找能生视频的模型。没有可用视频模型时，App 会直接回复「没有可用的视频模型」。注意：聊天模型（比如 gpt 系列）不能生视频，得是 sora、veo、kling、seedance 这类名字带 video 的模型。\n\n【系统提示词】\n设置 → 高级里填，比如「回我问题的时候记得叫我大王」。这是最高优先级指令，每一轮都会提醒模型遵守。\n\n【思考强度】\n自动：模型自己决定；不思考：最快；低/中/高：想得越久答得越细；拉满：想最久。模型不一定都认这个设置，不认就没效果。\n\n【对话管理】\n左上角返回对话列表，新建对话在列表页。长按对话可以改名、删除。打开旧对话会自动停在最新消息。\n\n【报错怎么办】\nApp 会把错误说成人话：sk 不对、余额不足、地址或模型名写错、太频繁、服务器忙、网络断开（开了代理时先关代理或把接口域名设直连试试）。\n\n【反馈与分享】\n设置 → 关于：点「反馈」提交问题，写清怎么复现；点「分享」把下载链接发给朋友。朋友下载后自签安装（免费签名 7 天，到期重签，数据不丢）。"
 
 object AppScope {
 val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -2497,15 +2602,39 @@ fun MessageRow(message: ChatMessage, isStreaming: Boolean, onContinue: (() -> Un
             message.images?.forEach { b64 ->
                 val bmp = remember(b64) { decodeBase64Bitmap(b64) }
                 if (bmp != null) {
-                    Image(
-                        bitmap = bmp.asImageBitmap(),
-                        contentDescription = null,
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier
-                            .widthIn(max = 220.dp)
-                            .heightIn(max = 220.dp)
-                            .clip(RoundedCornerShape(20.dp))
-                    )
+                    val ctx = LocalContext.current
+                    var showMenu by remember(b64) { mutableStateOf(false) }
+                    Box {
+                        Image(
+                            bitmap = bmp.asImageBitmap(),
+                            contentDescription = null,
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier
+                                .widthIn(max = 220.dp)
+                                .heightIn(max = 220.dp)
+                                .clip(RoundedCornerShape(20.dp))
+                                .combinedClickable(
+                                    onClick = {},
+                                    onLongClick = { showMenu = true }
+                                )
+                        )
+                        DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
+                            DropdownMenuItem(
+                                text = { Text("保存到相册") },
+                                onClick = {
+                                    showMenu = false
+                                    saveImageToGallery(ctx, b64)
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("分享") },
+                                onClick = {
+                                    showMenu = false
+                                    shareImage(ctx, b64)
+                                }
+                            )
+                        }
+                    }
                 }
             }
             val reasoning = message.reasoning
@@ -2652,6 +2781,9 @@ fun VideoBubble(fileName: String) {
             OutlinedButton(onClick = { showPlayer = true }) {
                 Text("▶ 播放", fontSize = 12.sp)
             }
+            OutlinedButton(onClick = { saveVideoToGallery(ctx, fileName) }) {
+                Text("保存到相册", fontSize = 12.sp)
+            }
             OutlinedButton(onClick = { shareVideo(ctx, fileName) }) {
                 Text("分享", fontSize = 12.sp)
             }
@@ -2659,6 +2791,59 @@ fun VideoBubble(fileName: String) {
     }
     if (showPlayer) {
         VideoPlayerDialog(fileName) { showPlayer = false }
+    }
+}
+
+fun saveImageToGallery(ctx: Context, b64: String) {
+    try {
+        val data = Base64.decode(b64, Base64.DEFAULT)
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, "jijian-" + System.currentTimeMillis() + ".jpg")
+            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+            put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/极简AI")
+        }
+        val uri = ctx.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+            ?: throw Exception("相册写入失败")
+        ctx.contentResolver.openOutputStream(uri)?.use { it.write(data) }
+        Toast.makeText(ctx, "已保存到相册", Toast.LENGTH_SHORT).show()
+    } catch (e: Exception) {
+        Toast.makeText(ctx, "保存失败：${e.message}", Toast.LENGTH_SHORT).show()
+    }
+}
+
+fun shareImage(ctx: Context, b64: String) {
+    try {
+        val data = Base64.decode(b64, Base64.DEFAULT)
+        val file = File(ctx.cacheDir, "share-" + System.currentTimeMillis() + ".jpg")
+        file.writeBytes(data)
+        val uri = FileProvider.getUriForFile(ctx, ctx.packageName + ".fileprovider", file)
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "image/*"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        ctx.startActivity(Intent.createChooser(intent, "分享图片"))
+    } catch (e: Exception) {
+        Toast.makeText(ctx, "分享失败：${e.message}", Toast.LENGTH_SHORT).show()
+    }
+}
+
+fun saveVideoToGallery(ctx: Context, fileName: String) {
+    try {
+        val file = VideoFiles.file(ctx, fileName)
+        val values = ContentValues().apply {
+            put(MediaStore.Video.Media.DISPLAY_NAME, fileName)
+            put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+            put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/极简AI")
+        }
+        val uri = ctx.contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+            ?: throw Exception("相册写入失败")
+        ctx.contentResolver.openOutputStream(uri)?.use { out ->
+            file.inputStream().use { it.copyTo(out) }
+        }
+        Toast.makeText(ctx, "已保存到相册", Toast.LENGTH_SHORT).show()
+    } catch (e: Exception) {
+        Toast.makeText(ctx, "保存失败：${e.message}", Toast.LENGTH_SHORT).show()
     }
 }
 
@@ -3087,7 +3272,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 TextButton(onClick = { showHelp = true }) { Text("📖 说明") }
                 Row(Modifier.fillMaxWidth()) {
                     Text("版本", modifier = Modifier.weight(1f))
-                    Text("1.6.30", color = Color.Gray)
+                    Text("1.6.31", color = Color.Gray)
                 }
             }
             Spacer(Modifier.height(24.dp))
