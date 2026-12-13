@@ -2263,58 +2263,7 @@ struct SettingsView: View {
                 } header: {
                     Text("服务商（可存多套）")
                 } footer: {
-                    Text("点一套就切换，聊天页右上角也能切。点铅笔编辑，左滑删除。下面编辑的是打勾的这一套。")
-                }
-
-                Section {
-                    TextField("给这一套起个名字，比如 DeepSeek", text: nameBinding)
-                } header: {
-                    Text("名字")
-                }
-
-                Section {
-                    HStack {
-                        Group {
-                            if showKey {
-                                TextField("sk-...", text: $settings.apiKey)
-                            } else {
-                                SecureField("sk-...", text: $settings.apiKey)
-                            }
-                        }
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        Button { showKey.toggle() } label: {
-                            Image(systemName: showKey ? "eye.slash" : "eye")
-                        }
-                        .buttonStyle(.borderless)
-                    }
-                    Button("从剪贴板粘贴") {
-                        if let s = UIPasteboard.general.string { settings.apiKey = s.trimmed }
-                    }
-                } header: {
-                    Text("API Key（sk）")
-                } footer: {
-                    Text("只保存在这台手机的钥匙串里。")
-                }
-
-                Section {
-                    TextField("https://api.openai.com/v1", text: $settings.baseURL)
-                        .keyboardType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack {
-                            ForEach(presets, id: \.0) { p in
-                                Button(p.0) { settings.baseURL = p.1 }
-                                    .buttonStyle(.bordered)
-                                    .font(.caption)
-                            }
-                        }
-                    }
-                } header: {
-                    Text("接口地址")
-                } footer: {
-                    Text("支持所有 OpenAI 兼容接口（中转站一般填域名就行）。实际请求：\(APIClient.normalize(settings.baseURL))/chat/completions")
+                    Text("点一套就切换，聊天页右上角也能切。点铅笔编辑名字、sk 和接口地址，左滑删除。")
                 }
 
                 Section {
