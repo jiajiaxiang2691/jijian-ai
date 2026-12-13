@@ -549,9 +549,7 @@ extension APIClient {
             do {
                 return parseJob(try await jsonRequest("/video/generations", method: "POST", body: body))
             } catch let e2 as APIError where e2.status == 404 || e2.status == 405 {
-                // 这套接口没有生视频专用通道，改走聊天通道直接要视频
-                return try await videoViaChat(model: model, prompt: prompt, size: size,
-                                              seconds: seconds, image: image)
+                throw APIError(message: "没有可用的视频模型")
             }
         }
     }
@@ -1647,8 +1645,10 @@ struct ChatView: View {
                         settings.videoModel = found
                         updateMessage(replyID) { $0.content = "识别到生视频模型 \(found)，正在生成…一般要 1～5 分钟，别关 App。" }
                     } else {
-                        model = chatModel
-                        updateMessage(replyID) { $0.content = "这套 sk 的 \(list.count) 个模型里没找到专用生视频模型，改用聊天模型 \(chatModel) 直接要视频…" }
+                        updateMessage(replyID) { $0.content = "没有可用的视频模型" }
+                        store.save()
+                        streamTask = nil
+                        return
                     }
                 }
                 var job = try await client.createVideo(model: model, prompt: prompt, size: size,
