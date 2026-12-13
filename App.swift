@@ -1817,6 +1817,162 @@ struct ChatView: View {
     }
 }
 
+/// 把模型回复的 Markdown 排成正常版面：标题加粗放大、表格对齐、列表、代码块
+struct MarkdownText: View {
+    let text: String
+
+    static func inline(_ s: String) -> AttributedString {
+        let opts = AttributedString.MarkdownParsingOptions(
+            allowsExtendedAttributes: false,
+            interpretedSyntax: .inlineOnlyPreservingWhitespace,
+            failurePolicy: .returnPartiallyParsedIfPossible)
+        return (try? AttributedString(markdown: s, options: opts)) ?? AttributedString(s)
+    }
+
+    private enum Block: Identifiable {
+        case heading(Int, String)
+        case paragraph(String)
+        case bullet(String)
+        case numbered(String, String)
+        case quote(String)
+        case code(String)
+        case table([[String]])
+        case divider
+        var id: String {
+            switch self {
+            case .heading(let l, let t): return "h\(l)\(t)"
+            case .paragraph(let t): return "p\(t)"
+            case .bullet(let t): return "b\(t)"
+            case .numbered(let n, let t): return "n\(n)\(t)"
+            case .quote(let t): return "q\(t)"
+            case .code(let t): return "c\(t)"
+            case .table(let rows): return "t\(rows.flatMap { $0 }.joined())"
+            case .divider: return "d"
+            }
+        }
+    }
+
+    private var blocks: [Block] {
+        var out: [Block] = []
+        var para: [String] = []
+        var code: [String]? = nil
+        var table: [[String]] = []
+        func flushPara() {
+            if !para.isEmpty { out.append(.paragraph(para.joined(separator: "\n"))); para = [] }
+        }
+        func flushTable() {
+            if !table.isEmpty { out.append(.table(table)); table = [] }
+        }
+        for raw in text.components(separatedBy: "\n") {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("```") {
+                if code != nil { out.append(.code(code!.joined(separator: "\n"))); code = nil }
+                else { flushPara(); flushTable(); code = [] }
+                continue
+            }
+            if code != nil { code!.append(raw); continue }
+            if line.isEmpty { flushPara(); flushTable(); continue }
+            if line.hasPrefix("|") && line.hasSuffix("|") && line.count > 2 {
+                let cells = line.dropFirst().dropLast()
+                    .components(separatedBy: "|")
+                    .map { $0.trimmingCharacters(in: .whitespaces) }
+                let isSep = cells.allSatisfy { c in
+                    !c.isEmpty && c.allSatisfy { $0 == "-" || $0 == ":" || $0 == " " }
+                }
+                if !isSep { flushPara(); table.append(cells) }
+                continue
+            }
+            flushTable()
+            if line == "---" || line == "***" || line == "___" {
+                flushPara(); out.append(.divider); continue
+            }
+            if line.hasPrefix("#") {
+                let level = line.prefix { $0 == "#" }.count
+                let rest = String(line.dropFirst(level)).trimmingCharacters(in: .whitespaces)
+                if level <= 6 && !rest.isEmpty {
+                    flushPara(); out.append(.heading(level, rest)); continue
+                }
+            }
+            if line.hasPrefix("- ") || line.hasPrefix("* ") || line.hasPrefix("+ ") {
+                flushPara(); out.append(.bullet(String(line.dropFirst(2)))); continue
+            }
+            if line.hasPrefix("> ") {
+                flushPara(); out.append(.quote(String(line.dropFirst(2)))); continue
+            }
+            if let m = line.range(of: #"^\d+[.、)]\s+"#, options: .regularExpression) {
+                flushPara()
+                let num = String(line[..<m.upperBound]).trimmingCharacters(in: .whitespaces)
+                out.append(.numbered(num, String(line[m.upperBound...])))
+                continue
+            }
+            para.append(line)
+        }
+        if let c = code { out.append(.code(c.joined(separator: "\n"))) }
+        flushPara(); flushTable()
+        return out
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(blocks) { block in
+                switch block {
+                case .heading(let level, let t):
+                    Text(Self.inline(t))
+                        .font(level <= 1 ? .title3.weight(.bold)
+                              : level == 2 ? .headline
+                              : .subheadline.weight(.semibold))
+                        .padding(.top, 4)
+                case .paragraph(let t):
+                    Text(Self.inline(t))
+                case .bullet(let t):
+                    HStack(alignment: .top, spacing: 6) {
+                        Text("•").foregroundColor(.secondary)
+                        Text(Self.inline(t))
+                    }
+                case .numbered(let n, let t):
+                    HStack(alignment: .top, spacing: 6) {
+                        Text(n).foregroundColor(.secondary)
+                        Text(Self.inline(t))
+                    }
+                case .quote(let t):
+                    HStack(alignment: .top, spacing: 8) {
+                        RoundedRectangle(cornerRadius: 2).fill(Color.accentColor).frame(width: 3)
+                        Text(Self.inline(t)).foregroundColor(.secondary)
+                    }
+                case .code(let t):
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        Text(t)
+                            .font(.system(.footnote, design: .monospaced))
+                            .textSelection(.enabled)
+                            .padding(10)
+                    }
+                    .background(Color.black.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+                case .table(let rows):
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(Array(rows.enumerated()), id: \.offset) { i, row in
+                            HStack(alignment: .top, spacing: 10) {
+                                ForEach(Array(row.enumerated()), id: \.offset) { _, cell in
+                                    Text(Self.inline(cell))
+                                        .font(i == 0 ? .footnote.weight(.semibold) : .footnote)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                            }
+                            .padding(.vertical, 5)
+                            if i < rows.count - 1 { Divider() }
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .background(Color.black.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
+                case .divider:
+                    Divider()
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .textSelection(.enabled)
+    }
+}
+
 struct MessageRow: View {
     let message: ChatMessage
     let isStreaming: Bool
@@ -1885,10 +2041,9 @@ struct MessageRow: View {
                                                            startPoint: .topLeading, endPoint: .bottomTrailing),
                                             in: RoundedRectangle(cornerRadius: 20))
                         } else {
-                            Text(Self.render(message.content))
+                            MarkdownText(text: message.content)
                                 .padding(.horizontal, 14)
                                 .padding(.vertical, 10)
-                                .foregroundColor(.primary)
                                 .glassSurface(cornerRadius: 20)
                         }
                     }
@@ -1917,6 +2072,10 @@ struct MessageRow: View {
     }
 
     static func render(_ s: String) -> AttributedString {
+        MarkdownText.inline(s)
+    }
+
+    static func renderOld(_ s: String) -> AttributedString {
         let opts = AttributedString.MarkdownParsingOptions(
             allowsExtendedAttributes: false,
             interpretedSyntax: .inlineOnlyPreservingWhitespace,
