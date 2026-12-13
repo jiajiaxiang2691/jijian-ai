@@ -2266,6 +2266,75 @@ struct ProviderEditView: View {
     }
 }
 
+
+// MARK: - 使用说明
+
+struct HelpView: View {
+    var body: some View {
+        Form {
+                Section {
+                    Text("点右上角齿轮进设置 → 添加服务商，填名字、sk（API Key）、接口地址，保存。再选聊天模型：点「获取模型列表」从列表里选，或手填模型名。回到聊天页就能聊了。")
+                } header: {
+                    Text("第一次使用")
+                }
+                Section {
+                    Text("可以存多套 sk。设置里点一套就切换，聊天页右上角也能切。点铅笔编辑名字、sk 和接口地址，左滑（安卓点删除）可以删。接口地址填中转站域名就行，App 会自动补全。")
+                } header: {
+                    Text("服务商")
+                }
+                Section {
+                    Text("回复是流式的，思考过程可以点开看。长按文字可以选中复制，自己发的也能选。退出聊天页面不会中断回复，回来就能看到。")
+                } header: {
+                    Text("聊天")
+                }
+                Section {
+                    Text("点输入框左边的 + ：发照片让 AI 看图；发视频会截取画面给 AI 看，自己发的视频点开能播放；发文件可以读文本、PDF、Word、Excel、PPT 里的文字（安卓暂时只能读文本类文件）。")
+                } header: {
+                    Text("发图片、视频、文件")
+                }
+                Section {
+                    Text("不用点按钮，直接在聊天里打字说「生成一个视频：海边日落」，就按你这句话生成。想指定规格写在话里，比如「横屏，15 秒」，不写默认竖屏 10 秒。附一张图再说生成视频，那张图会作首帧。生成好的视频在聊天里点开播放，可以保存和分享。")
+                } header: {
+                    Text("生成视频")
+                }
+                Section {
+                    Text("聊天和生视频可以用不同的服务商：设置 → 生视频 → 选生视频用哪套，再填那套里能生视频的模型，留空会自动识别。没有可用视频模型时，App 会直接回复「没有可用的视频模型」。注意：聊天模型（比如 gpt 系列）不能生视频，得是 sora、veo、kling、seedance 这类名字带 video 的模型。")
+                } header: {
+                    Text("生视频用哪套 sk")
+                }
+                Section {
+                    Text("设置 → 高级里填，比如「回我问题的时候记得叫我大王」。这是最高优先级指令，每一轮都会提醒模型遵守。")
+                } header: {
+                    Text("系统提示词")
+                }
+                Section {
+                    Text("自动：模型自己决定；不思考：最快；低/中/高：想得越久答得越细；拉满：想最久。模型不一定都认这个设置，不认就没效果。")
+                } header: {
+                    Text("思考强度")
+                }
+                Section {
+                    Text("左上角返回对话列表，新建对话在列表页。长按对话可以改名、删除。打开旧对话会自动停在最新消息。")
+                } header: {
+                    Text("对话管理")
+                }
+                Section {
+                    Text("App 会把错误说成人话：sk 不对、余额不足、地址或模型名写错、太频繁、服务器忙、网络断开（开了代理时先关代理或把接口域名设直连试试）。")
+                } header: {
+                    Text("报错怎么办")
+                }
+                Section {
+                    Text("设置 → 关于：点「反馈」提交问题，写清怎么复现；点「分享」把下载链接发给朋友。朋友下载后自签安装（免费签名 7 天，到期重签，数据不丢）。")
+                } header: {
+                    Text("反馈与分享")
+                }
+        }
+        .scrollContentBackground(.hidden)
+        .background { AppBackdrop() }
+        .navigationTitle("使用说明")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
 // MARK: - Settings view
 
 struct SettingsView: View {
@@ -2430,6 +2499,11 @@ struct SettingsView: View {
                     }
                     ShareLink(item: URL(string: "https://github.com/jiajiaxiang2691/jijian-ai/releases/latest")!) {
                         Label("分享", systemImage: "square.and.arrow.up")
+                    }
+                    NavigationLink {
+                        HelpView()
+                    } label: {
+                        Label("使用说明", systemImage: "book")
                     }
                     HStack {
                         Text("版本")
