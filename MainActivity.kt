@@ -62,6 +62,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -1615,7 +1619,21 @@ fun ConversationListScreen(store: Store, onOpen: (String) -> Unit, onSettings: (
     var renameText by remember { mutableStateOf("") }
     var menuFor by remember { mutableStateOf<Conversation?>(null) }
 
-    Column(Modifier.fillMaxSize()) {
+    var dragTotal by remember { mutableStateOf(0f) }
+    Column(
+        Modifier
+            .fillMaxSize()
+            .pointerInput(Unit) {
+                detectHorizontalDragGestures(
+                    onDragStart = { dragTotal = 0f },
+                    onHorizontalDrag = { _, amount -> dragTotal += amount },
+                    onDragEnd = {
+                        if (dragTotal > 220f) onSettings()
+                        else if (dragTotal < -220f) onOpen(store.newConversation().id)
+                    }
+                )
+            }
+    ) {
         Row(
             Modifier
                 .fillMaxWidth()
@@ -2356,11 +2374,15 @@ fontSize = 13.sp, color = Color.Gray
 )
 }
 } else {
+val keyboard = LocalSoftwareKeyboardController.current
 LazyColumn(
 state = listState,
 modifier = Modifier
 .fillMaxWidth()
-.weight(1f),
+.weight(1f)
+.pointerInput(Unit) {
+detectTapGestures(onTap = { keyboard?.hide() })
+},
 contentPadding = PaddingValues(14.dp),
 verticalArrangement = Arrangement.spacedBy(14.dp)
 ) {
@@ -3272,7 +3294,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 TextButton(onClick = { showHelp = true }) { Text("📖 说明") }
                 Row(Modifier.fillMaxWidth()) {
                     Text("版本", modifier = Modifier.weight(1f))
-                    Text("1.6.31", color = Color.Gray)
+                    Text("1.6.32", color = Color.Gray)
                 }
             }
             Spacer(Modifier.height(24.dp))

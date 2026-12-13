@@ -1357,6 +1357,18 @@ struct ContentView: View {
             }
             .scrollContentBackground(.hidden)
             .background { AppBackdrop() }
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 60)
+                    .onEnded { v in
+                        guard abs(v.translation.width) > 90,
+                              abs(v.translation.width) > abs(v.translation.height) * 1.5 else { return }
+                        if v.translation.width > 0 {
+                            showSettings = true
+                        } else {
+                            newChat()
+                        }
+                    }
+            )
             .overlay {
                 if store.conversations.isEmpty {
                     VStack(spacing: 12) {
@@ -1486,6 +1498,11 @@ struct ChatView: View {
                                value: conversation?.messages.count)
                 }
                 .scrollDismissesKeyboard(.interactively)
+                .simultaneousGesture(
+                    TapGesture().onEnded {
+                        if inputFocused { inputFocused = false }
+                    }
+                )
                 .bottomAnchored()
                 .onChange(of: conversation?.messages.last?.content) { _ in
                     proxy.scrollTo("bottom", anchor: .bottom)
