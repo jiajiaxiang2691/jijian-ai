@@ -1334,6 +1334,7 @@ struct ChatView: View {
     @State private var videoSeconds = 10
     @FocusState private var inputFocused: Bool
     @State private var focusLostAt: Date?
+    @State private var showPlusDialog = false
 
     private var conversation: Conversation? {
         store.conversations.first { $0.id == conversationID }
@@ -1559,39 +1560,37 @@ struct ChatView: View {
                     .overlay(RoundedRectangle(cornerRadius: 22)
                         .stroke(Color.blue.opacity(inputFocused ? 0.45 : 0), lineWidth: 1.2))
                     .animation(.easeInOut(duration: 0.2), value: inputFocused)
-                ZStack {
-                    plusMenu
-                        .opacity(streamTask == nil && !hasContent ? 1 : 0)
-                        .scaleEffect(streamTask == nil && !hasContent ? 1 : 0.4)
-                        .rotationEffect(.degrees(streamTask == nil && !hasContent ? 0 : 90))
-                        .allowsHitTesting(streamTask == nil && !hasContent)
-                    Button { send() } label: {
-                        Image(systemName: "arrow.up")
-                            .font(.system(size: 16, weight: .bold))
-                            .frame(width: 38, height: 38)
-                    }
-                    .glassProminentButton()
-                    .clipShape(Circle())
-                    .disabled(loadingAttachments)
-                    .opacity(streamTask == nil && hasContent ? 1 : 0)
-                    .scaleEffect(streamTask == nil && hasContent ? 1 : 0.4)
-                    .rotationEffect(.degrees(streamTask == nil && hasContent ? 0 : -90))
-                    .allowsHitTesting(streamTask == nil && hasContent)
-                    Button { streamTask?.cancel() } label: {
-                        Image(systemName: "stop.fill")
-                            .font(.system(size: 15, weight: .bold))
-                            .frame(width: 38, height: 38)
-                    }
-                    .glassButton()
-                    .clipShape(Circle())
-                    .opacity(streamTask != nil ? 1 : 0)
-                    .scaleEffect(streamTask != nil ? 1 : 0.4)
-                    .allowsHitTesting(streamTask != nil)
+                Button {
+                    if streamTask != nil { streamTask?.cancel() }
+                    else if hasContent { send() }
+                    else { showPlusDialog = true }
+                } label: {
+                    Image(systemName: streamTask != nil ? "stop.fill"
+                          : (hasContent ? "arrow.up" : "plus"))
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundStyle(hasContent && streamTask == nil
+                                         ? Color.white : Color.primary)
+                        .frame(width: 38, height: 38)
+                        .background {
+                            Circle().fill(LinearGradient(
+                                colors: [.blue, .purple],
+                                startPoint: .topLeading, endPoint: .bottomTrailing))
+                                .opacity(hasContent && streamTask == nil ? 1 : 0)
+                        }
+                        .glassSurface(cornerRadius: 19)
+                        .contentTransition(.symbolEffect(.replace))
                 }
-                .frame(width: 38, height: 38)
+                .buttonStyle(.plain)
+                .disabled(loadingAttachments && hasContent)
                 .padding(.bottom, 2)
-                .animation(.spring(response: 0.36, dampingFraction: 0.72), value: hasContent)
-                .animation(.spring(response: 0.36, dampingFraction: 0.72), value: streamTask != nil)
+                .animation(.snappy(duration: 0.28), value: hasContent)
+                .animation(.snappy(duration: 0.28), value: streamTask != nil)
+                .confirmationDialog("添加", isPresented: $showPlusDialog,
+                                    titleVisibility: .hidden) {
+                    Button("照片或视频") { showPhotoPicker = true }
+                    Button("文件") { showFileImporter = true }
+                    Button("取消", role: .cancel) {}
+                }
             }
             .padding(.horizontal, 10)
             .animation(.spring(response: 0.32, dampingFraction: 0.82), value: hasContent)
