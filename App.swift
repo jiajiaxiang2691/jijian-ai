@@ -209,12 +209,15 @@ final class AppSettings: ObservableObject {
     @Published var temperature: Double { didSet { d.set(temperature, forKey: "temperature") } }
     /// 思考强度：auto=不发参数 / none=不思考 / low / medium / high / max
     @Published var reasoningEffort: String { didSet { d.set(reasoningEffort, forKey: "reasoningEffort") } }
+    /// 生视频单独用哪套服务商（nil = 跟着当前聊天这套）
+    @Published var videoProviderID: UUID? { didSet { d.set(videoProviderID?.uuidString, forKey: "videoProvider") } }
 
     init() {
         systemPrompt = d.string(forKey: "systemPrompt") ?? ""
         useTemperature = d.bool(forKey: "useTemperature")
         temperature = (d.object(forKey: "temperature") as? Double) ?? 0.7
         reasoningEffort = d.string(forKey: "reasoningEffort") ?? "auto"
+        videoProviderID = d.string(forKey: "videoProvider").flatMap(UUID.init(uuidString:))
         if let data = d.data(forKey: "providers"),
            let list = try? JSONDecoder().decode([Provider].self, from: data), !list.isEmpty {
             providers = list
@@ -294,6 +297,14 @@ final class AppSettings: ObservableObject {
     var model: String { get { active.model } set { var p = active; p.model = newValue; active = p } }
     var savedModels: [String] { get { active.models } set { var p = active; p.models = newValue; active = p } }
     var videoModel: String { get { active.videoModel ?? "" } set { var p = active; p.videoModel = newValue; active = p } }
+
+    var videoProvider: Provider {
+        providers.first { $0.id == videoProviderID } ?? active
+    }
+    func setVideoModel(_ v: String, for p: Provider) {
+        guard let i = providers.firstIndex(where: { $0.id == p.id }) else { return }
+        providers[i].videoModel = v
+    }
 
     var trimmedKey: String { apiKey.trimmingCharacters(in: .whitespacesAndNewlines) }
     var isReady: Bool { !trimmedKey.isEmpty && !model.trimmingCharacters(in: .whitespaces).isEmpty }
@@ -1614,7 +1625,7 @@ struct ChatView: View {
     private func send() {
         let text = input.trimmed
         if let prompt = videoPrompt(from: text) {
-            guard !settings.trimmedKey.isEmpty else { showSettings = true; return }
+            guard !settings.key(for: settings.videoProvider).trimmed.isEmpty else { showSettings = true; return }
             if text.contains("横屏") { videoSize = "1280x720" }
             else if text.contains("方形") || text.contains("正方形") { videoSize = "1024x1024" }
             else if text.contains("竖屏") { videoSize = "720x1280" }
@@ -1663,9 +1674,11 @@ struct ChatView: View {
         store.conversations[idx].messages.append(reply)
         store.save()
 
-        let client = APIClient(baseURL: settings.baseURL, apiKey: settings.trimmedKey)
-        let chosen = settings.videoModel.trimmed
-        let chatModel = settings.model.trimmed
+        let vp = settings.videoProvider
+        let client = APIClient(baseURL: vp.baseURL,
+                               apiKey: settings.key(for: vp).trimmingCharacters(in: .whitespacesAndNewlines))
+        let chosen = (vp.videoModel ?? "").trimmed
+        let chatModel = vp.model.trimmed
         let size = videoSize
         let seconds = videoSeconds
 
@@ -1673,11 +1686,11 @@ struct ChatView: View {
             do {
                 var model = chosen
                 if model.isEmpty {
-                    updateMessage(replyID) { $0.content = "正在自动识别这套 sk 里能生视频的模型…" }
+                    updateMessage(replyID) { $0.content = "正在自动识别「\(vp.name)」这套 sk 里能生视频的模型…" }
                     let list = (try? await client.listModels()) ?? []
                     if let found = VideoModelPicker.pick(from: list) {
                         model = found
-                        settings.videoModel = found
+                        settings.setVideoModel(found, for: vp)
                         updateMessage(replyID) { $0.content = "识别到生视频模型 \(found)，正在生成…一般要 1～5 分钟，别关 App。" }
                     } else {
                         updateMessage(replyID) { $0.content = "没有可用的视频模型" }
@@ -2222,6 +2235,15 @@ struct SettingsView: View {
     @State private var editingProvider: Provider?
     @State private var addingProvider = false
 
+    private var videoProviderBinding: Binding<UUID?> {
+        Binding(get: { settings.videoProviderID },
+                set: { settings.videoProviderID = $0; models = settings.videoProvider.models })
+    }
+    private var videoModelBinding: Binding<String> {
+        Binding(get: { settings.videoProvider.videoModel ?? "" },
+                set: { settings.setVideoModel($0, for: settings.videoProvider) })
+    }
+
     private var nameBinding: Binding<String> {
         Binding(get: { settings.active.name },
                 set: { var p = settings.active; p.name = $0; settings.active = p })
@@ -2299,7 +2321,13 @@ struct SettingsView: View {
                 }
 
                 Section {
-                    TextField("能生视频的模型名", text: $settings.videoModel)
+                    Picker("用哪套服务商生视频", selection: videoProviderBinding) {
+                        Text("跟当前聊天同一套").tag(UUID?.none)
+                        ForEach(settings.providers) { p in
+                            Text(p.name).tag(UUID?.some(p.id))
+                        }
+                    }
+                    TextField("能生视频的模型名", text: videoModelBinding)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                     if !models.isEmpty {
@@ -2308,9 +2336,9 @@ struct SettingsView: View {
                         }
                     }
                 } header: {
-                    Text("生视频模型")
+                    Text("生视频")
                 } footer: {
-                    Text("填这套 sk 里能生成视频的模型（名字一般带 sora、veo、kling、video）。聊天页点 + → 生成视频就能用。没有就留空。")
+                    Text("聊天和生视频可以用不同的服务商：上面选生视频用哪套，下面填那套里能生成视频的模型（名字一般带 sora、veo、kling、video），留空会自动识别。聊天里打字说“生成一个视频：…”就生成。")
                 }
 
                 Section {
