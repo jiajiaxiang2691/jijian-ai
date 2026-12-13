@@ -1732,7 +1732,7 @@ struct MessageRow: View {
                                 .resizable()
                                 .scaledToFit()
                                 .frame(maxWidth: 220, maxHeight: 220)
-                                .clipShape(RoundedRectangle(cornerRadius: 12))
+                                .clipShape(RoundedRectangle(cornerRadius: 20))
                         }
                     }
                 }
