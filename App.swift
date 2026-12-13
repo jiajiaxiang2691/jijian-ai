@@ -2424,10 +2424,10 @@ struct SettingsView: View {
 
                 Section {
                     Link(destination: URL(string: "https://github.com/jiajiaxiang2691/jijian-ai/issues/new")!) {
-                        Label("反馈问题（帮我找 BUG）", systemImage: "ladybug")
+                        Label("反馈", systemImage: "ladybug")
                     }
                     ShareLink(item: URL(string: "https://github.com/jiajiaxiang2691/jijian-ai/releases/latest")!) {
-                        Label("分享下载链接给朋友", systemImage: "square.and.arrow.up")
+                        Label("分享", systemImage: "square.and.arrow.up")
                     }
                     HStack {
                         Text("版本")
