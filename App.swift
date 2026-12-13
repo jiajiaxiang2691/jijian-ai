@@ -2048,29 +2048,6 @@ struct MessageRow: View {
                                 .glassSurface(cornerRadius: 20)
                         }
                     }
-                    if !isStreaming {
-                        HStack(spacing: 16) {
-                            Button {
-                                UIPasteboard.general.string = message.content
-                                copied = true
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { copied = false }
-                            } label: {
-                                Label(copied ? "已复制" : "复制",
-                                      systemImage: copied ? "checkmark" : "doc.on.doc")
-                                    .font(.caption)
-                            }
-                            if let regen = onRegenerate {
-                                Button { regen() } label: {
-                                    Label("重新生成", systemImage: "arrow.clockwise").font(.caption)
-                                }
-                            }
-                            Button(role: .destructive) { onDelete() } label: {
-                                Label("删除", systemImage: "trash").font(.caption)
-                            }
-                        }
-                        .foregroundColor(.secondary)
-                        .padding(.horizontal, 4)
-                    }
                 } else if isStreaming && (message.reasoning ?? "").isEmpty {
                     ProgressView().padding(10)
                 }
