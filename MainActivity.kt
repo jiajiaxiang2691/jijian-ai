@@ -967,6 +967,52 @@ fun TypingDots() {
 }
 
 
+
+// 打开链接：抓网页正文塞给模型（模型本身没有浏览器）
+object LinkFetcher {
+fun urls(text: String): List<String> {
+val out = mutableListOf<String>()
+for (m in Regex("""https?://[^\s<>"']+""").findAll(text)) {
+val u = m.value.trimEnd('。', '，', '；', '、', '）', ')', '】', '」')
+if (u !in out) out.add(u)
+if (out.size >= 3) break
+}
+return out
+}
+
+fun fetchText(url: String): String? {
+return try {
+val conn = URL(url).openConnection() as HttpURLConnection
+conn.connectTimeout = 20000
+conn.readTimeout = 20000
+conn.instanceFollowRedirects = true
+conn.setRequestProperty(
+"User-Agent",
+"Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36"
+)
+conn.setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9")
+if (conn.responseCode !in 200..399) return null
+val bytes = conn.inputStream.readBytes()
+var html = String(bytes, Charsets.UTF_8)
+if (html.contains("�")) html = String(bytes, charset("GB18030"))
+var t = html
+for (tag in listOf("script", "style", "noscript", "svg", "head")) {
+t = t.replace(Regex("<$tag[\\s\\S]*?</$tag>", RegexOption.IGNORE_CASE), " ")
+}
+t = t.replace(Regex("<br\\s*/?>|</p>|</div>|</li>|</tr>|</h\\d>", RegexOption.IGNORE_CASE), "\n")
+t = t.replace(Regex("<[^>]+>"), " ")
+for ((a, b) in listOf(
+"&nbsp;" to " ", "&amp;" to "&", "&lt;" to "<", "&gt;" to ">",
+"&quot;" to "\"", "&#39;" to "'", "&middot;" to "·"
+)) t = t.replace(a, b)
+val text = t.lines().map { it.trim() }.filter { it.isNotEmpty() }.joinToString("\n")
+if (text.length <= 20) null else text.take(20000)
+} catch (e: Exception) {
+null
+}
+}
+}
+
 // MARK: - Markdown 解析
 
 sealed interface MdBlock {
@@ -1620,6 +1666,17 @@ if (r.isNotEmpty()) m.reasoning = (m.reasoning?: "") + r
 }
 }
 try {
+val lastUserText = conv.messages.lastOrNull { it.role == "user" }?.content ?: ""
+for (url in LinkFetcher.urls(lastUserText)) {
+val page = withContext(Dispatchers.IO) { LinkFetcher.fetchText(url) }
+history.put(
+JSONObject().put("role", "user").put(
+"content",
+if (page != null) "【我打开了链接 $url，网页内容如下，请根据它回答】\n$page"
+else "【链接 $url 没打开，可能是要登录、提取码或被网站拦了，请如实告诉我，不要编造内容】"
+)
+)
+}
 client.stream(model, history, effort) { ev ->
 // 回调在 IO 线程，攒批后切主线程刷
 when (ev) {
@@ -2828,7 +2885,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 TextButton(onClick = { showHelp = true }) { Text("📖 说明") }
                 Row(Modifier.fillMaxWidth()) {
                     Text("版本", modifier = Modifier.weight(1f))
-                    Text("1.6.22", color = Color.Gray)
+                    Text("1.6.23", color = Color.Gray)
                 }
             }
             Spacer(Modifier.height(24.dp))

@@ -1903,6 +1903,18 @@ struct ChatView: View {
                 }
             }
             do {
+                var history = history
+                if let lastUserText = store.conversations[idx].messages.last(where: { $0.role == "user" })?.content {
+                    for url in LinkFetcher.urls(in: lastUserText) {
+                        if let page = await LinkFetcher.fetchText(url) {
+                            history.append(["role": "user",
+                                "content": "【我打开了链接 \(url.absoluteString)，网页内容如下，请根据它回答】\n\(page)"])
+                        } else {
+                            history.append(["role": "user",
+                                "content": "【链接 \(url.absoluteString) 没打开，可能是要登录、提取码或被网站拦了，请如实告诉我，不要编造内容】"])
+                        }
+                    }
+                }
                 for try await ev in client.stream(model: model, messages: history, temperature: temp,
                                                   reasoningEffort: settings.reasoningEffort) {
                     switch ev {
@@ -1933,6 +1945,55 @@ struct ChatView: View {
             store.save()
             streamTask = nil
         }
+    }
+}
+
+
+/// 打开链接：抓网页正文塞给模型（模型本身没有浏览器）
+enum LinkFetcher {
+    static func urls(in text: String) -> [URL] {
+        guard let re = try? NSRegularExpression(pattern: #"https?://[^\s<>\"']+"#) else { return [] }
+        let ns = text as NSString
+        var out: [URL] = []
+        for m in re.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
+            var raw = ns.substring(with: m.range)
+            while let last = raw.last, "，。；、）)】」".contains(last) { raw.removeLast() }
+            if let u = URL(string: raw), !out.contains(u) { out.append(u) }
+            if out.count >= 3 { break }
+        }
+        return out
+    }
+
+    static func fetchText(_ url: URL) async -> String? {
+        var req = URLRequest(url: url, timeoutInterval: 20)
+        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+                     forHTTPHeaderField: "User-Agent")
+        req.setValue("zh-CN,zh;q=0.9", forHTTPHeaderField: "Accept-Language")
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse, (200..<400).contains(http.statusCode)
+        else { return nil }
+        let html = String(data: data, encoding: .utf8)
+            ?? String(data: data, encoding: .init(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue))))
+            ?? ""
+        guard !html.isEmpty else { return nil }
+        var t = html
+        for tag in ["script", "style", "noscript", "svg", "head"] {
+            t = t.replacingOccurrences(of: "<\(tag)[\\s\\S]*?</\(tag)>", with: " ",
+                                       options: [.regularExpression, .caseInsensitive])
+        }
+        t = t.replacingOccurrences(of: "<br\\s*/?>|</p>|</div>|</li>|</tr>|</h\\d>",
+                                   with: "\n", options: [.regularExpression, .caseInsensitive])
+        t = t.replacingOccurrences(of: "<[^>]+>", with: " ", options: .regularExpression)
+        for (a, b) in [("&nbsp;", " "), ("&amp;", "&"), ("&lt;", "<"), ("&gt;", ">"),
+                       ("&quot;", "\""), ("&#39;", "'"), ("&middot;", "·")] {
+            t = t.replacingOccurrences(of: a, with: b)
+        }
+        let lines = t.components(separatedBy: "\n")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        let text = lines.joined(separator: "\n")
+        guard text.count > 20 else { return nil }
+        return String(text.prefix(20000))
     }
 }
 
