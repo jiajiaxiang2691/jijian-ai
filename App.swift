@@ -1777,11 +1777,21 @@ struct ChatView: View {
     private func generate(continueFrom: UUID? = nil) {
         guard streamTask == nil, let idx = store.index(of: conversationID) else { return }
         var history: [[String: Any]] = []
-        if !settings.systemPrompt.trimmed.isEmpty {
-            history.append(["role": "system", "content": settings.systemPrompt])
+        let sys = settings.systemPrompt.trimmed
+        if !sys.isEmpty {
+            history.append(["role": "system",
+                            "content": "【用户设定的最高优先级指令，每次回复都必须遵守】\n\(sys)"])
         }
         for m in store.conversations[idx].messages where !(m.role == "assistant" && m.content.isEmpty) && m.videoFile == nil {
             history.append(m.apiPayload)
+        }
+        if !sys.isEmpty, history.count > 1 {
+            // 对话太长时模型容易忘，在最后一条用户消息前再提醒一次
+            let reminder: [String: Any] = ["role": "system",
+                "content": "提醒：严格遵守用户设定的指令：\(sys)"]
+            if let lastUser = history.lastIndex(where: { ($0["role"] as? String) == "user" }) {
+                history.insert(reminder, at: lastUser)
+            }
         }
         if continueFrom != nil {
             history.append(["role": "user", "content": "（上一条回答被截断了，请从断掉的地方接着往下写，不要重复已经写过的内容，也不要重新开头。）"])
