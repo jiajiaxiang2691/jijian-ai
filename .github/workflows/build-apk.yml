@@ -1,0 +1,73 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Arrange Android project from flat files
+        run: |
+          set -e
+          mkdir -p android/app/src/main/java/com/jiajiaxiang/skchat
+          mkdir -p android/app/src/main/res/xml
+          cp settings.gradle.kts android/settings.gradle.kts
+          cp root-build.gradle.kts android/build.gradle.kts
+          cp app-build.gradle.kts android/app/build.gradle.kts
+          cp AndroidManifest.xml android/app/src/main/AndroidManifest.xml
+          cp MainActivity.kt android/app/src/main/java/com/jiajiaxiang/skchat/MainActivity.kt
+          cat > android/app/src/main/res/xml/file_paths.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <paths>
+              <files-path name="videos" path="videos/" />
+              <cache-path name="cache" path="." />
+          </paths>
+          EOF
+          ls -R android
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Build debug APK
+        run: |
+          set -o pipefail
+          gradle -p android assembleDebug --stacktrace 2>&1 | tee build-apk.log | grep -E "e: |error:|FAILED|BUILD" || true
+          test -f android/app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Verify APK size
+        run: |
+          set -e
+          APK=android/app/build/outputs/apk/debug/app-debug.apk
+          SIZE=$(stat -c%s "$APK")
+          echo "APK size: $SIZE bytes"
+          if [ "$SIZE" -le 512000 ]; then
+            echo "APK too small (<=500KB), failing"
+            exit 1
+          fi
+          cp "$APK" JiJianAI.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: JiJianAI-apk
+          path: JiJianAI.apk
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: apk-${{ github.run_number }}
+          name: 极简AI 安卓 build ${{ github.run_number }}
+          files: JiJianAI.apk
