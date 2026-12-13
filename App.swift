@@ -2147,13 +2147,6 @@ struct MessageRow: View, Equatable {
                 } else if isStreaming && (message.reasoning ?? "").isEmpty {
                     TypingDots()
                 }
-                if let cont = onContinue, !isStreaming {
-                    Button { cont() } label: {
-                        Label("接着写", systemImage: "arrow.turn.down.right").font(.caption)
-                    }
-                    .glassButton()
-                    .controlSize(.small)
-                }
             }
             if !isUser { Spacer(minLength: 24) }
         }
