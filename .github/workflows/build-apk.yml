@@ -46,10 +46,8 @@ jobs:
           gradle-version: '8.7'
 
       - name: Decode signing keystore
-        env:
-          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
-          echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > android/release.p12
+          base64 -d release.p12.b64 > android/release.p12
           ls -l android/release.p12
 
       - name: Build release APK
