@@ -1862,7 +1862,6 @@ fun ConversationListScreen(store: Store, onOpen: (String) -> Unit, onSettings: (
                     onHorizontalDrag = { _, amount -> dragTotal += amount },
                     onDragEnd = {
                         if (dragTotal > 220f) onSettings()
-                        else if (dragTotal < -220f) onOpen(store.newConversation().id)
                     }
                 )
             }
@@ -2002,7 +2001,7 @@ val HELP_SECTIONS = listOf(
     "生成视频" to "直接打字说「生成一个视频：海边日落」，App 自动在所有服务商里找能生视频的模型。想指定规格写在话里，比如「横屏，15 秒」，不写默认竖屏 10 秒。附一张图再说生成视频，那张图会作首帧。生成好的视频点开播放，可以保存和分享。没有可用视频模型时，App 会直接回复「没有可用的视频模型」。",
     "系统提示词" to "设置 → 高级里填，比如「回我问题的时候记得叫我大王」。这是最高优先级指令，每一轮都会提醒模型遵守。",
     "思考强度" to "自动：模型自己决定；不思考：最快；低/中/高：想得越久答得越细；拉满：想最久。模型不一定都认这个设置，不认就没效果。",
-    "对话管理" to "主页从左往右划进设置，从右往左划新开一个聊天。长按对话可以改名、删除。打开旧对话会自动停在最新消息。",
+    "对话管理" to "主页从左往右划进设置。长按对话可以改名、删除。打开旧对话会自动停在最新消息。",
     "报错怎么办" to "App 会把错误说成人话：sk 不对、余额不足、地址或模型名写错、太频繁、服务器忙、网络断开（开了代理时先关代理或把接口域名设直连试试）。",
     "反馈与分享" to "设置 → 关于：点「反馈」提交问题，写清怎么复现；点「分享」把下载链接发给朋友。"
 )
@@ -3655,7 +3654,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 TextButton(onClick = { showHelp = true }) { Text("▤  说明", color = Color(0xFF007AFF)) }
                 Row(Modifier.fillMaxWidth()) {
                     Text("版本", modifier = Modifier.weight(1f))
-                    Text("1.6.48", color = Color.Gray)
+                    Text("1.6.49", color = Color.Gray)
                 }
             }
             Spacer(Modifier.height(24.dp))

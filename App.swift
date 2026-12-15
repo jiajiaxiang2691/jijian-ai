@@ -1422,8 +1422,6 @@ struct ContentView: View {
                               abs(v.translation.width) > abs(v.translation.height) * 1.5 else { return }
                         if v.translation.width > 0 {
                             showSettings = true
-                        } else {
-                            newChat()
                         }
                     }
             )
@@ -2945,7 +2943,7 @@ struct HelpView: View {
                     Text("思考强度")
                 }
                 Section {
-                    Text("主页从左往右划进设置，从右往左划新开一个聊天。长按对话可以改名、删除。打开旧对话会自动停在最新消息。")
+                    Text("主页从左往右划进设置。长按对话可以改名、删除。打开旧对话会自动停在最新消息。")
                 } header: {
                     Text("对话管理")
                 }
