@@ -2261,6 +2261,7 @@ fun imagePrompt(text: String): String? {
 val t = text.trimmed()
 if (t.isEmpty()) return null
 val patterns = listOf(
+Regex("""(给我|发给我|我要|想要|发|来|搞|弄)(一|一个|一张|一幅|个|张)[^，。,.]{0,12}?(图片|照片|插画|海报|头像|壁纸|表情包|图)"""),
 Regex("""(生成|生|做|制作|画|来|搞)(一|一个|一张|幅|个|张)?[^，。,.]{0,6}(图片|图|照片|插画|海报|头像|壁纸|表情包)"""),
 Regex("""画(一|一个|一只|一张|幅)"""),
 Regex("""(生成|生|做|来)(一个|一只|一头|一条|一匹)"""),
@@ -3589,7 +3590,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 TextButton(onClick = { showHelp = true }) { Text("▤  说明", color = Color(0xFF007AFF)) }
                 Row(Modifier.fillMaxWidth()) {
                     Text("版本", modifier = Modifier.weight(1f))
-                    Text("1.6.43", color = Color.Gray)
+                    Text("1.6.44", color = Color.Gray)
                 }
             }
             Spacer(Modifier.height(24.dp))
