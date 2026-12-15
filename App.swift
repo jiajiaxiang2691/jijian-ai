@@ -1400,12 +1400,6 @@ struct ContentView: View {
                         }
                         .padding(.vertical, 2)
                     }
-                    .swipeActions(edge: .leading) {
-                        Button { renaming = c; renameText = c.title } label: {
-                            Label("改名", systemImage: "pencil")
-                        }
-                        .tint(.orange)
-                    }
                     .contextMenu {
                         Button { renaming = c; renameText = c.title } label: {
                             Label("修改名称", systemImage: "pencil")
@@ -1417,7 +1411,6 @@ struct ContentView: View {
                         } label: { Label("删除", systemImage: "trash") }
                     }
                 }
-                .onDelete { store.delete(at: $0) }
                 .listRowBackground(Color.clear)
             }
             .scrollContentBackground(.hidden)
