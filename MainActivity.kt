@@ -1166,7 +1166,7 @@ fun TypingDots() {
 object LinkFetcher {
 fun urls(text: String): List<String> {
 val out = mutableListOf<String>()
-for (m in Regex("""https?://[^\s<>"']+""").findAll(text)) {
+for (m in Regex("""https?://[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+""").findAll(text)) {
 val u = m.value.trimEnd('。', '，', '；', '、', '）', ')', '】', '」')
 if (u !in out) out.add(u)
 if (out.size >= 3) break
@@ -3590,7 +3590,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 TextButton(onClick = { showHelp = true }) { Text("▤  说明", color = Color(0xFF007AFF)) }
                 Row(Modifier.fillMaxWidth()) {
                     Text("版本", modifier = Modifier.weight(1f))
-                    Text("1.6.46", color = Color.Gray)
+                    Text("1.6.47", color = Color.Gray)
                 }
             }
             Spacer(Modifier.height(24.dp))

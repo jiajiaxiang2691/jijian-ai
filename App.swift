@@ -2291,7 +2291,7 @@ struct ChatView: View {
 /// 打开链接：抓网页正文塞给模型（模型本身没有浏览器）
 enum LinkFetcher {
     static func urls(in text: String) -> [URL] {
-        guard let re = try? NSRegularExpression(pattern: #"https?://[^\s<>\"']+"#) else { return [] }
+        guard let re = try? NSRegularExpression(pattern: #"https?://[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+"#) else { return [] }
         let ns = text as NSString
         var out: [URL] = []
         for m in re.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
