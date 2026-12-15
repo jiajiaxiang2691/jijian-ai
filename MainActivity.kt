@@ -1136,7 +1136,102 @@ if (text.length <= 20) null else text.take(20000)
 null
 }
 }
+fun isLanzou(url: String): Boolean {
+val h = try { URL(url).host.lowercase() } catch (e: Exception) { "" }
+return h.contains("lanzou") || h.contains("woozooo")
 }
+
+fun extractCode(text: String): String {
+val m = Regex("""(?:提取码|密码|访问码)\s*[:：]?\s*([A-Za-z0-9]{3,8})""").find(text)
+return m?.groupValues?.get(1) ?: ""
+}
+
+private fun httpGet(url: String, referer: String? = null): ByteArray? {
+return try {
+val conn = URL(url).openConnection() as HttpURLConnection
+conn.connectTimeout = 30000
+conn.readTimeout = 30000
+conn.instanceFollowRedirects = true
+conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36")
+if (referer != null) conn.setRequestProperty("Referer", referer)
+if (conn.responseCode !in 200..399) null else conn.inputStream.readBytes()
+} catch (e: Exception) { null }
+}
+
+// 蓝奏云：带提取码把文件真下载下来，压缩包解开读里面的文本
+fun downloadLanzou(url: String, code: String): String? {
+val page = httpGet(url)?.let { String(it, Charsets.UTF_8) } ?: return null
+val fileName = Regex("""<div class="md">([^<]+)""").find(page)?.groupValues?.get(1)?.trim() ?: "蓝奏云文件"
+val tp = Regex("""link\.href = '([^']+)'""").find(page)?.groupValues?.get(1) ?: return null
+val tpURL = URL(URL(url), tp).toString()
+val tpPage = httpGet(tpURL, url)?.let { String(it, Charsets.UTF_8) } ?: return null
+val ajax = Regex("""url : '(https://[^']+ajaxfile\.php\?file=\d+)'""").find(tpPage)?.groupValues?.get(1) ?: return null
+val sign = Regex("""var vidksek = '([^']+)'""").find(tpPage)?.groupValues?.get(1) ?: return null
+val resp = try {
+val conn = URL(ajax).openConnection() as HttpURLConnection
+conn.requestMethod = "POST"
+conn.doOutput = true
+conn.connectTimeout = 30000
+conn.readTimeout = 30000
+conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36")
+conn.setRequestProperty("Referer", url)
+conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
+conn.outputStream.use { it.write("action=downprocess&sign=$sign&p=$code&kd=1".toByteArray()) }
+if (conn.responseCode !in 200..399) return null
+String(conn.inputStream.readBytes(), Charsets.UTF_8)
+} catch (e: Exception) { return null }
+val obj = try { JSONObject(resp) } catch (e: Exception) { return null }
+if (obj.optString("zt") != "1") return null
+val dl = obj.optString("dom") + "/file/" + obj.optString("url")
+val data = httpGet(dl, url) ?: return null
+if (data.size > 20_000_000) return null
+return describe(fileName, data)
+}
+
+private val textExts = setOf("py","js","ts","json","md","txt","html","css","java","kt","swift","sh","yml","yaml","xml","csv","ini","cfg","toml","c","cpp","h","go","rs","php","rb","log")
+
+fun describe(fileName: String, data: ByteArray): String {
+val sizeKB = maxOf(1, data.size / 1024)
+if (data.size > 4 && data[0] == 0x50.toByte() && data[1] == 0x4B.toByte()) {
+val names = mutableListOf<String>()
+val texts = mutableListOf<Pair<String, String>>()
+try {
+ZipInputStream(ByteArrayInputStream(data)).use { zip ->
+var e = zip.nextEntry
+while (e != null) {
+if (!e.isDirectory) {
+names.add(e.name)
+val ext = e.name.substringAfterLast('.', "").lowercase()
+if (ext in textExts) {
+val bytes = zip.readBytes()
+var t = String(bytes, Charsets.UTF_8)
+if (t.contains("�")) t = String(bytes, charset("GB18030"))
+texts.add(e.name to t)
+}
+}
+e = zip.nextEntry
+}
+}
+} catch (ex: Exception) { }
+val out = StringBuilder("【已从蓝奏云下载并解开 $fileName（$sizeKB KB），里面有 ${names.size} 个文件：${names.joinToString("、")}】\n")
+var budget = 60000
+for ((name, t) in texts) {
+if (budget <= 0) break
+val take = t.take(budget)
+budget -= take.length
+out.append("\n----- 文件 $name -----\n$take\n")
+}
+if (texts.isEmpty()) out.append("（包里没有可直接读的文本文件，请根据文件名分析，并如实说明）")
+return out.toString()
+}
+val t = String(data, Charsets.UTF_8)
+if (!t.contains('\u0000') && !t.contains("�")) {
+return "【已从蓝奏云下载 $fileName（$sizeKB KB），内容如下】\n" + t.take(60000)
+}
+return "【已从蓝奏云下载 $fileName（$sizeKB KB），是二进制文件，读不了内容，请根据文件名分析并如实说明】"
+}
+}
+
 
 // MARK: - Markdown 解析
 
@@ -1933,6 +2028,16 @@ if (finished) break
 try {
 val lastUserText = conv.messages.lastOrNull { it.role == "user" }?.content ?: ""
 for (url in LinkFetcher.urls(lastUserText)) {
+if (LinkFetcher.isLanzou(url)) {
+val content = withContext(Dispatchers.IO) { LinkFetcher.downloadLanzou(url, LinkFetcher.extractCode(lastUserText)) }
+history.put(
+JSONObject().put("role", "user").put(
+"content",
+content ?: "【蓝奏云链接 $url 没下载下来，可能是提取码不对或被拦了，请如实告诉我，不要编造文件内容】"
+)
+)
+continue
+}
 val page = withContext(Dispatchers.IO) { LinkFetcher.fetchText(url) }
 history.put(
 JSONObject().put("role", "user").put(
@@ -3397,7 +3502,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 TextButton(onClick = { showHelp = true }) { Text("▤  说明", color = Color(0xFF007AFF)) }
                 Row(Modifier.fillMaxWidth()) {
                     Text("版本", modifier = Modifier.weight(1f))
-                    Text("1.6.40", color = Color.Gray)
+                    Text("1.6.41", color = Color.Gray)
                 }
             }
             Spacer(Modifier.height(24.dp))

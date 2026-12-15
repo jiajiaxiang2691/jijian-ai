@@ -2162,7 +2162,14 @@ struct ChatView: View {
                 var history = history
                 if let lastUserText = store.conversations[idx].messages.last(where: { $0.role == "user" })?.content {
                     for url in LinkFetcher.urls(in: lastUserText) {
-                        if let page = await LinkFetcher.fetchText(url) {
+                        if LinkFetcher.isLanzou(url) {
+                            if let content = await LinkFetcher.downloadLanzou(url, code: LinkFetcher.extractCode(in: lastUserText)) {
+                                history.append(["role": "user", "content": content])
+                            } else {
+                                history.append(["role": "user",
+                                    "content": "【蓝奏云链接 \(url.absoluteString) 没下载下来，可能是提取码不对或被拦了，请如实告诉我，不要编造文件内容】"])
+                            }
+                        } else if let page = await LinkFetcher.fetchText(url) {
                             history.append(["role": "user",
                                 "content": "【我打开了链接 \(url.absoluteString)，网页内容如下，请根据它回答】\n\(page)"])
                         } else {
@@ -2252,7 +2259,98 @@ enum LinkFetcher {
         guard text.count > 20 else { return nil }
         return String(text.prefix(20000))
     }
+    // 蓝奏云：带提取码把文件真下载下来，压缩包解开读里面的文本，喂给模型分析
+    static func isLanzou(_ url: URL) -> Bool {
+        let h = (url.host ?? "").lowercased()
+        return h.contains("lanzou") || h.contains("woozooo")
+    }
+
+    static func extractCode(in text: String) -> String {
+        for pat in [#"(?:提取码|密码|访问码)\s*[:：]?\s*([A-Za-z0-9]{3,8})"#] {
+            if let re = try? NSRegularExpression(pattern: pat),
+               let m = re.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+               let r = Range(m.range(at: 1), in: text) {
+                return String(text[r])
+            }
+        }
+        return ""
+    }
+
+    private static func get(_ url: URL, referer: String? = nil) async -> Data? {
+        var req = URLRequest(url: url, timeoutInterval: 30)
+        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+                     forHTTPHeaderField: "User-Agent")
+        if let referer { req.setValue(referer, forHTTPHeaderField: "Referer") }
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse, (200..<400).contains(http.statusCode)
+        else { return nil }
+        return data
+    }
+
+    private static func match(_ pat: String, in s: String) -> String? {
+        guard let re = try? NSRegularExpression(pattern: pat),
+              let m = re.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)),
+              m.numberOfRanges > 1, let r = Range(m.range(at: 1), in: s) else { return nil }
+        return String(s[r])
+    }
+
+    static func downloadLanzou(_ url: URL, code: String) async -> String? {
+        guard let pageData = await get(url) else { return nil }
+        let page = String(data: pageData, encoding: .utf8) ?? ""
+        let fileName = match(#"<div class="md">([^<]+)"#, in: page)?.trimmingCharacters(in: .whitespaces) ?? "蓝奏云文件"
+        guard let tp = match(#"link\.href = '([^']+)'"#, in: page),
+              let tpURL = URL(string: tp, relativeTo: url)?.absoluteURL,
+              let tpData = await get(tpURL, referer: url.absoluteString) else { return nil }
+        let tpPage = String(data: tpData, encoding: .utf8) ?? ""
+        guard let ajax = match(#"url : '(https://[^']+ajaxfile\.php\?file=\d+)'"#, in: tpPage),
+              let sign = match(#"var vidksek = '([^']+)'"#, in: tpPage),
+              let ajaxURL = URL(string: ajax) else { return nil }
+        var req = URLRequest(url: ajaxURL, timeoutInterval: 30)
+        req.httpMethod = "POST"
+        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15",
+                     forHTTPHeaderField: "User-Agent")
+        req.setValue(url.absoluteString, forHTTPHeaderField: "Referer")
+        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        let body = "action=downprocess&sign=\(sign)&p=\(code)&kd=1"
+        req.httpBody = body.data(using: .utf8)
+        guard let (respData, _) = try? await URLSession.shared.data(for: req),
+              let obj = try? JSONSerialization.jsonObject(with: respData) as? [String: Any],
+              "\(obj["zt"] ?? "")" == "1",
+              let dom = obj["dom"] as? String, let path = obj["url"] as? String,
+              let dlURL = URL(string: dom + "/file/" + path),
+              let fileData = await get(dlURL, referer: url.absoluteString),
+              fileData.count <= 20_000_000 else { return nil }
+        return describe(fileName: fileName, data: fileData)
+    }
+
+    private static let textExts: Set<String> = ["py","js","ts","json","md","txt","html","css","java","kt","swift","sh","yml","yaml","xml","csv","ini","cfg","toml","c","cpp","h","go","rs","php","rb","log"]
+
+    static func describe(fileName: String, data: Data) -> String {
+        let sizeKB = max(1, data.count / 1024)
+        if data.count > 4, data[0] == 0x50, data[1] == 0x4B {
+            let entries = ZipReader.entries(data).filter { !$0.name.hasSuffix("/") }
+            var out = "【已从蓝奏云下载并解开 \(fileName)（\(sizeKB) KB），里面有 \(entries.count) 个文件：\(entries.map { $0.name }.joined(separator: "、"))】\n"
+            var budget = 60000
+            for e in entries {
+                let ext = (e.name as NSString).pathExtension.lowercased()
+                guard textExts.contains(ext), budget > 0,
+                      let d = ZipReader.data(data, entry: e),
+                      let t = String(data: d, encoding: .utf8) ?? String(data: d, encoding: .init(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue))))
+                else { continue }
+                let take = String(t.prefix(budget))
+                budget -= take.count
+                out += "\n----- 文件 \(e.name) -----\n\(take)\n"
+            }
+            if budget == 60000 { out += "（包里没有可直接读的文本文件，请根据文件名分析，并如实说明）" }
+            return out
+        }
+        if let t = String(data: data, encoding: .utf8), !t.contains("\u{0}") {
+            return "【已从蓝奏云下载 \(fileName)（\(sizeKB) KB），内容如下】\n\(String(t.prefix(60000)))"
+        }
+        return "【已从蓝奏云下载 \(fileName)（\(sizeKB) KB），是二进制文件，读不了内容，请根据文件名分析并如实说明】"
+    }
 }
+
 
 /// 把模型回复的 Markdown 排成正常版面：标题加粗放大、表格对齐、列表、代码块
 struct MarkdownText: View {
