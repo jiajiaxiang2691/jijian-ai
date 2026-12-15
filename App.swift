@@ -546,6 +546,68 @@ struct APIClient {
 
 // MARK: - Video generation
 
+/// 免费图源兜底：sk 生不了图时也不让用户空手——先免费生图，失败再找真实照片
+enum FreeImage {
+    static let subjects: [(String, String)] = [
+        ("小猫", "cat"), ("猫", "cat"), ("小狗", "dog"), ("狗", "dog"), ("熊猫", "panda"),
+        ("兔子", "rabbit"), ("鸟", "bird"), ("鱼", "fish"), ("马", "horse"), ("花", "flower"),
+        ("山", "mountain"), ("海", "ocean"), ("湖", "lake"), ("雪", "snow"), ("雨", "rain"),
+        ("城市", "city"), ("森林", "forest"), ("日落", "sunset"), ("星空", "starry sky"),
+        ("月亮", "moon"), ("太阳", "sun"), ("汽车", "car"), ("飞机", "airplane"),
+        ("美食", "food"), ("咖啡", "coffee"), ("蛋糕", "cake"), ("女孩", "girl"),
+        ("男孩", "boy"), ("风景", "landscape"), ("建筑", "architecture"), ("桥", "bridge")
+    ]
+
+    static func keyword(_ prompt: String) -> String {
+        for (cn, en) in subjects where prompt.contains(cn) { return en }
+        let words = prompt.components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { $0.count > 1 && $0.allSatisfy { $0.isASCII } }
+        return words.isEmpty ? prompt : words.joined(separator: " ")
+    }
+
+    private static func get(_ url: URL, timeout: TimeInterval = 60) async -> Data? {
+        var req = URLRequest(url: url, timeoutInterval: timeout)
+        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15",
+                     forHTTPHeaderField: "User-Agent")
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse, http.statusCode == 200,
+              data.count > 5000 else { return nil }
+        return data
+    }
+
+    private static func isImage(_ d: Data) -> Bool {
+        guard d.count > 4 else { return false }
+        return (d[0] == 0xFF && d[1] == 0xD8) || (d[0] == 0x89 && d[1] == 0x50)
+            || (d[0] == 0x47 && d[1] == 0x49) || (d[0] == 0x52 && d[1] == 0x49)
+    }
+
+    static func fetch(prompt: String, size: String) async -> Data? {
+        let parts = size.split(separator: "x").compactMap { Int($0) }
+        let w = parts.first ?? 1024, h = parts.count > 1 ? parts[1] : 1024
+        // 1) 免费生图（按提示词生成）
+        let seed = Int.random(in: 1...999999)
+        let enc = prompt.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? prompt
+        if let u = URL(string: "https://image.pollinations.ai/prompt/\(enc)?width=\(w)&height=\(h)&nologo=true&seed=\(seed)"),
+           let d = await get(u, timeout: 90), isImage(d) { return d }
+        // 2) Openverse 真实照片（按主题搜）
+        let kw = keyword(prompt)
+        let kwEnc = kw.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? kw
+        if let u = URL(string: "https://api.openverse.org/v1/images/?q=\(kwEnc)&page_size=5&filter_dead=false"),
+           let d = await get(u, timeout: 30),
+           let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+           let results = obj["results"] as? [[String: Any]] {
+            for r in results.shuffled() {
+                if let s = r["url"] as? String, let iu = URL(string: s),
+                   let img = await get(iu, timeout: 30), isImage(img) { return img }
+            }
+        }
+        // 3) 实在不行给一张随机风景图，总比没有强
+        if let u = URL(string: "https://picsum.photos/\(w)/\(h)?random=\(seed)"),
+           let d = await get(u, timeout: 30), isImage(d) { return d }
+        return nil
+    }
+}
+
 enum ImageModelPicker {
     static let keywords = ["gpt-image", "seedream", "dall-e", "flux", "imagen",
                            "stable-diffusion", "sdxl", "midjourney", "ideogram",
@@ -1904,7 +1966,15 @@ struct ChatView: View {
                             }
                         }
                         if !foundAny {
-                            updateMessage(replyID) { $0.content = "没有可用的图片模型" }
+                            updateMessage(replyID) { $0.content = "这几套 sk 都生不了图，我换免费图源给你弄一张…" }
+                            if let data = await FreeImage.fetch(prompt: prompt, size: size) {
+                                updateMessage(replyID) { m in
+                                    m.images = [data]
+                                    m.content = "给你弄来了，长按图片可以保存到相册。"
+                                }
+                            } else {
+                                updateMessage(replyID) { $0.content = "图片没弄来，可能是网络问题，等会儿再让我试一次。" }
+                            }
                             store.save()
                             streamTask = nil
                             return
@@ -1921,8 +1991,16 @@ struct ChatView: View {
             } catch let e as URLError where e.code == .cancelled {
                 updateMessage(replyID) { $0.content = "已停止等待。" }
             } catch {
-                errorText = friendlyError(error)
-                updateMessage(replyID) { $0.content = "图片没生成出来，看上面的错误提示。" }
+                updateMessage(replyID) { $0.content = "这套 sk 生图失败了，我换免费图源给你弄一张…" }
+                if let data = await FreeImage.fetch(prompt: prompt, size: size) {
+                    updateMessage(replyID) { m in
+                        m.images = [data]
+                        m.content = "给你弄来了，长按图片可以保存到相册。"
+                    }
+                } else {
+                    errorText = friendlyError(error)
+                    updateMessage(replyID) { $0.content = "图片没弄来，看上面的错误提示。" }
+                }
             }
             store.save()
             streamTask = nil
@@ -2780,7 +2858,7 @@ struct HelpView: View {
                     Text("打开链接")
                 }
                 Section {
-                    Text("不用点按钮，直接打字说「生成一张图片：粉色的小猪」，App 自动在所有服务商里找能生图的模型。生成好的图片长按可以保存到相册和分享。没有可用图片模型时，App 会直接回复「没有可用的图片模型」。")
+                    Text("不用点按钮，直接打字说「生成一张图片：粉色的小猪」，App 自动在所有服务商里找能生图的模型。生成好的图片长按可以保存到相册和分享。sk 生不了图时 App 会自动换免费图源给你弄一张，不会让你空手。")
                 } header: {
                     Text("生成图片")
                 }

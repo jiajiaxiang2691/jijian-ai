@@ -151,6 +151,7 @@ import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.SocketTimeoutException
 import java.net.URL
+import java.net.URLEncoder
 import java.net.UnknownHostException
 import java.util.UUID
 import javax.net.ssl.SSLException
@@ -942,6 +943,71 @@ class APIClient(val baseURL: String, val apiKey: String) {
 }
 
 data class VideoJob(val id: String, val status: String, val progress: Int? = null, val url: String? = null)
+
+// 免费图源兜底：sk 生不了图时也不让用户空手——先免费生图，失败再找真实照片
+object FreeImage {
+private val subjects = listOf(
+"小猫" to "cat", "猫" to "cat", "小狗" to "dog", "狗" to "dog", "熊猫" to "panda",
+"兔子" to "rabbit", "鸟" to "bird", "鱼" to "fish", "马" to "horse", "花" to "flower",
+"山" to "mountain", "海" to "ocean", "湖" to "lake", "雪" to "snow", "雨" to "rain",
+"城市" to "city", "森林" to "forest", "日落" to "sunset", "星空" to "starry sky",
+"月亮" to "moon", "太阳" to "sun", "汽车" to "car", "飞机" to "airplane",
+"美食" to "food", "咖啡" to "coffee", "蛋糕" to "cake", "女孩" to "girl",
+"男孩" to "boy", "风景" to "landscape", "建筑" to "architecture", "桥" to "bridge"
+)
+
+fun keyword(prompt: String): String {
+for ((cn, en) in subjects) if (prompt.contains(cn)) return en
+val words = prompt.split(Regex("[^A-Za-z0-9]+")).filter { it.length > 1 }
+return if (words.isEmpty()) prompt else words.joinToString(" ")
+}
+
+private fun get(url: String, timeoutMs: Int = 60000): ByteArray? {
+return try {
+val conn = URL(url).openConnection() as HttpURLConnection
+conn.connectTimeout = timeoutMs
+conn.readTimeout = timeoutMs
+conn.instanceFollowRedirects = true
+conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36")
+if (conn.responseCode != 200) null
+else conn.inputStream.readBytes().takeIf { it.size > 5000 }
+} catch (e: Exception) { null }
+}
+
+private fun isImage(d: ByteArray): Boolean {
+if (d.size <= 4) return false
+val b0 = d[0].toInt() and 0xFF
+val b1 = d[1].toInt() and 0xFF
+return (b0 == 0xFF && b1 == 0xD8) || (b0 == 0x89 && b1 == 0x50) ||
+(b0 == 0x47 && b1 == 0x49) || (b0 == 0x52 && b1 == 0x49)
+}
+
+fun fetch(prompt: String, size: String): ByteArray? {
+val parts = size.split("x").mapNotNull { it.toIntOrNull() }
+val w = parts.getOrNull(0) ?: 1024
+val h = parts.getOrNull(1) ?: 1024
+val seed = (1..999999).random()
+val enc = URLEncoder.encode(prompt, "UTF-8").replace("+", "%20")
+get("https://image.pollinations.ai/prompt/$enc?width=$w&height=$h&nologo=true&seed=$seed", 90000)
+?.takeIf { isImage(it) }?.let { return it }
+val kw = URLEncoder.encode(keyword(prompt), "UTF-8")
+val json = get("https://api.openverse.org/v1/images/?q=$kw&page_size=5&filter_dead=false", 30000)
+if (json != null) {
+try {
+val results = JSONObject(String(json, Charsets.UTF_8)).optJSONArray("results")
+if (results != null) {
+val idx = (0 until results.length()).shuffled()
+for (i in idx) {
+val s = results.optJSONObject(i)?.optString("url") ?: continue
+get(s, 30000)?.takeIf { isImage(it) }?.let { return it }
+}
+}
+} catch (e: Exception) { }
+}
+get("https://picsum.photos/$w/$h?random=$seed", 30000)?.takeIf { isImage(it) }?.let { return it }
+return null
+}
+}
 
 object ImageModelPicker {
 val keywords = listOf(
@@ -1867,7 +1933,7 @@ val HELP_SECTIONS = listOf(
     "聊天" to "回复是流式的，思考过程可以点开看。长按文字可以选中复制，自己发的也能选。退出聊天页面不会中断回复，回来就能看到。键盘开着时点一下聊天背景，键盘自动收起。",
     "发图片、视频、文件" to "点输入框左边的 + ：发照片让 AI 看图；发视频会截取画面给 AI 看，自己发的视频点开能播放；发文件可以读文本、PDF、Word、Excel、PPT 里的文字。",
     "打开链接" to "直接把链接发给 AI，App 会先打开网页把内容读给它，再回答你。需要提取码的下载页只能读到页面信息，下不了文件。",
-    "生成图片" to "不用点按钮，直接打字说「生成一张图片：粉色的小猪」，App 自动在所有服务商里找能生图的模型。生成好的图片长按可以保存到相册和分享。没有可用图片模型时，App 会直接回复「没有可用的图片模型」。",
+    "生成图片" to "不用点按钮，直接打字说「生成一张图片：粉色的小猪」，App 自动在所有服务商里找能生图的模型。生成好的图片长按可以保存到相册和分享。sk 生不了图时 App 会自动换免费图源给你弄一张，不会让你空手。",
     "生成视频" to "直接打字说「生成一个视频：海边日落」，App 自动在所有服务商里找能生视频的模型。想指定规格写在话里，比如「横屏，15 秒」，不写默认竖屏 10 秒。附一张图再说生成视频，那张图会作首帧。生成好的视频点开播放，可以保存和分享。没有可用视频模型时，App 会直接回复「没有可用的视频模型」。",
     "系统提示词" to "设置 → 高级里填，比如「回我问题的时候记得叫我大王」。这是最高优先级指令，每一轮都会提醒模型遵守。",
     "思考强度" to "自动：模型自己决定；不思考：最快；低/中/高：想得越久答得越细；拉满：想最久。模型不一定都认这个设置，不认就没效果。",
@@ -2276,7 +2342,16 @@ break
 }
 }
 if (!foundAny) {
-updateMessage(replyID) { it.content = "没有可用的图片模型" }
+updateMessage(replyID) { it.content = "这几套 sk 都生不了图，我换免费图源给你弄一张…" }
+val data = withContext(Dispatchers.IO) { FreeImage.fetch(prompt, size) }
+if (data != null) {
+updateMessage(replyID) { m ->
+m.images = listOf(Base64.encodeToString(data, Base64.NO_WRAP))
+m.content = "给你弄来了，长按图片可以保存到相册。"
+}
+} else {
+updateMessage(replyID) { it.content = "图片没弄来，可能是网络问题，等会儿再让我试一次。" }
+}
 store.touchConversations()
 streamJob = null
 return@launch
@@ -2291,8 +2366,17 @@ m.content = "图片生成好了。"
 } catch (e: CancellationException) {
 updateMessage(replyID) { it.content = "已停止等待。" }
 } catch (e: Exception) {
+updateMessage(replyID) { it.content = "这套 sk 生图失败了，我换免费图源给你弄一张…" }
+val data = withContext(Dispatchers.IO) { FreeImage.fetch(prompt, size) }
+if (data != null) {
+updateMessage(replyID) { m ->
+m.images = listOf(Base64.encodeToString(data, Base64.NO_WRAP))
+m.content = "给你弄来了，长按图片可以保存到相册。"
+}
+} else {
 errorText = friendlyError(e)
-updateMessage(replyID) { it.content = "图片没生成出来，看上面的错误提示。" }
+updateMessage(replyID) { it.content = "图片没弄来，看上面的错误提示。" }
+}
 }
 store.touchConversations()
 streamJob = null
@@ -3505,7 +3589,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 TextButton(onClick = { showHelp = true }) { Text("▤  说明", color = Color(0xFF007AFF)) }
                 Row(Modifier.fillMaxWidth()) {
                     Text("版本", modifier = Modifier.weight(1f))
-                    Text("1.6.42", color = Color.Gray)
+                    Text("1.6.43", color = Color.Gray)
                 }
             }
             Spacer(Modifier.height(24.dp))
