@@ -2332,8 +2332,81 @@ enum LinkFetcher {
             .filter { !$0.isEmpty }
         let text = lines.joined(separator: "\n")
         guard text.count > 20 else { return nil }
+        if text.contains("加载中") || text.contains("数据加载") {
+            if let dyn = await dynamicAPIText(html: html, base: url), !dyn.isEmpty {
+                return String((dyn + "\n\n【页面静态文字】\n" + text).prefix(30000))
+            }
+        }
         return String(text.prefix(20000))
     }
+
+    // 有些页面正文是打开后才用接口加载的（静态文字只有“数据加载中”）：
+    // 找到页面脚本里调用的 /api/ 接口，直接读它返回的数据喂给模型
+    private static func dynamicAPIText(html: String, base: URL) async -> String? {
+        let scriptSrcs = allMatches(#"<script[^>]+src=["']([^"']+)["']"#, in: html)
+        var apiPaths: [String] = []
+        for src in scriptSrcs.prefix(6) {
+            guard let jsURL = URL(string: src, relativeTo: base)?.absoluteURL,
+                  jsURL.host == base.host,
+                  let data = await get(jsURL),
+                  let js = String(data: data, encoding: .utf8) else { continue }
+            for p in allMatches(#"(?:fetch|axios\.get)\(\s*["'](/api/[^"']+)["']"#, in: js) {
+                if !apiPaths.contains(p) { apiPaths.append(p) }
+            }
+            if apiPaths.count >= 3 { break }
+        }
+        for path in apiPaths.prefix(3) {
+            guard let apiURL = URL(string: path, relativeTo: base)?.absoluteURL,
+                  let data = await get(apiURL),
+                  let summary = summarizeJSON(data) else { continue }
+            return summary
+        }
+        return nil
+    }
+
+    private static func allMatches(_ pat: String, in s: String) -> [String] {
+        guard let re = try? NSRegularExpression(pattern: pat, options: [.caseInsensitive]) else { return [] }
+        let ns = s as NSString
+        return re.matches(in: s, range: NSRange(location: 0, length: ns.length)).compactMap { m in
+            m.numberOfRanges > 1 ? ns.substring(with: m.range(at: 1)) : nil
+        }
+    }
+
+    private static func summarizeJSON(_ data: Data) -> String? {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) else { return nil }
+        var arr: [Any] = []
+        if let a = obj as? [Any] { arr = a }
+        else if let d = obj as? [String: Any] {
+            for v in d.values {
+                if let a = v as? [Any], a.count > arr.count { arr = a }
+            }
+        }
+        guard !arr.isEmpty else { return nil }
+        let keys = ["filename", "name", "title", "file_type", "type", "download_count", "downloads", "upload_time", "created_at", "date", "description", "desc", "id"]
+        var lines = ["【这个页面打开后动态加载的数据，共 \(arr.count) 条，以下是前 \(min(arr.count, 200)) 条】"]
+        for item in arr.prefix(200) {
+            if let d = item as? [String: Any] {
+                var parts: [String] = []
+                for k in keys {
+                    guard let v = d[k], !(v is [Any]), !(v is [String: Any]) else { continue }
+                    let s = "\(v)".trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !s.isEmpty { parts.append(String(s.prefix(80))) }
+                }
+                if parts.isEmpty {
+                    for (k, v) in d.sorted(by: { $0.key < $1.key }).prefix(6) {
+                        if v is [Any] || v is [String: Any] { continue }
+                        parts.append("\(k)=\(String("\(v)".prefix(60)))")
+                    }
+                }
+                if !parts.isEmpty { lines.append(String(parts.joined(separator: " | ").prefix(240))) }
+            } else {
+                lines.append(String("\(item)".prefix(240)))
+            }
+        }
+        guard lines.count > 1 else { return nil }
+        return lines.joined(separator: "\n")
+    }
+
     // 蓝奏云：带提取码把文件真下载下来，压缩包解开读里面的文本，喂给模型分析
     static func isLanzou(_ url: URL) -> Bool {
         let h = (url.host ?? "").lowercased()

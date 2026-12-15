@@ -1200,11 +1200,76 @@ for ((a, b) in listOf(
 "&quot;" to "\"", "&#39;" to "'", "&middot;" to "·"
 )) t = t.replace(a, b)
 val text = t.lines().map { it.trim() }.filter { it.isNotEmpty() }.joinToString("\n")
-if (text.length <= 20) null else text.take(20000)
+if (text.length <= 20) return null
+if (text.contains("加载中") || text.contains("数据加载")) {
+val dyn = dynamicAPIText(html, url)
+if (!dyn.isNullOrEmpty()) return (dyn + "\n\n【页面静态文字】\n" + text).take(30000)
+}
+text.take(20000)
 } catch (e: Exception) {
 null
 }
 }
+
+// 有些页面正文是打开后才用接口加载的（静态文字只有“数据加载中”）：
+// 找到页面脚本里调用的 /api/ 接口，直接读它返回的数据喂给模型
+private fun dynamicAPIText(html: String, base: String): String? {
+val apiPaths = mutableListOf<String>()
+val baseHost = try { URL(base).host } catch (e: Exception) { "" }
+for (src in Regex("""<script[^>]+src=["']([^"']+)["']""", RegexOption.IGNORE_CASE).findAll(html).take(6)) {
+val jsURL = try { URL(URL(base), src.groupValues[1]) } catch (e: Exception) { continue }
+if (jsURL.host != baseHost) continue
+val js = httpGet(jsURL.toString())?.let { String(it, Charsets.UTF_8) } ?: continue
+for (m in Regex("""(?:fetch|axios\.get)\(\s*["'](/api/[^"']+)["']""").findAll(js)) {
+if (m.groupValues[1] !in apiPaths) apiPaths.add(m.groupValues[1])
+}
+if (apiPaths.size >= 3) break
+}
+for (path in apiPaths.take(3)) {
+val apiURL = try { URL(URL(base), path).toString() } catch (e: Exception) { continue }
+val data = httpGet(apiURL) ?: continue
+val summary = summarizeJSON(String(data, Charsets.UTF_8))
+if (!summary.isNullOrEmpty()) return summary
+}
+return null
+}
+
+private fun summarizeJSON(json: String): String? {
+val arr: JSONArray = try {
+val trimmed = json.trim()
+if (trimmed.startsWith("[")) JSONArray(trimmed) else {
+val obj = JSONObject(trimmed)
+var best = JSONArray()
+val it = obj.keys()
+while (it.hasNext()) {
+val v = obj.opt(it.next())
+if (v is JSONArray && v.length() > best.length()) best = v
+}
+best
+}
+} catch (e: Exception) { return null }
+if (arr.length() == 0) return null
+val keys = listOf("filename", "name", "title", "file_type", "type", "download_count", "downloads", "upload_time", "created_at", "date", "description", "desc", "id")
+val lines = mutableListOf("【这个页面打开后动态加载的数据，共 ${arr.length()} 条，以下是前 ${minOf(arr.length(), 200)} 条】")
+for (i in 0 until minOf(arr.length(), 200)) {
+val item = arr.opt(i)
+if (item is JSONObject) {
+val parts = mutableListOf<String>()
+for (k in keys) {
+if (!item.has(k) || item.isNull(k)) continue
+val v = item.opt(k)
+if (v is JSONArray || v is JSONObject) continue
+val s = v.toString().trim()
+if (s.isNotEmpty()) parts.add(s.take(80))
+}
+if (parts.isNotEmpty()) lines.add(parts.joinToString(" | ").take(240))
+} else if (item != null) {
+lines.add(item.toString().take(240))
+}
+}
+return if (lines.size > 1) lines.joinToString("\n") else null
+}
+
 fun isLanzou(url: String): Boolean {
 val h = try { URL(url).host.lowercase() } catch (e: Exception) { "" }
 return h.contains("lanzou") || h.contains("woozooo")
@@ -3590,7 +3655,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 TextButton(onClick = { showHelp = true }) { Text("▤  说明", color = Color(0xFF007AFF)) }
                 Row(Modifier.fillMaxWidth()) {
                     Text("版本", modifier = Modifier.weight(1f))
-                    Text("1.6.47", color = Color.Gray)
+                    Text("1.6.48", color = Color.Gray)
                 }
             }
             Spacer(Modifier.height(24.dp))
