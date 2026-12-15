@@ -17,8 +17,8 @@ targets:
       path: Sources/Info.plist
       properties:
         CFBundleDisplayName: 极简AI
-        CFBundleShortVersionString: "1.6.41"
-        CFBundleVersion: "66"
+        CFBundleShortVersionString: "1.6.42"
+        CFBundleVersion: "67"
         UILaunchScreen: {}
         UIApplicationSupportsIndirectInputEvents: true
         UISupportedInterfaceOrientations:

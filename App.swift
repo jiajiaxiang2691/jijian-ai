@@ -340,6 +340,9 @@ struct APIError: LocalizedError {
     var friendly: String {
         let m = message
         let low = m.lowercased()
+        if low.contains("insufficient") || low.contains("balance") || low.contains("quota") {
+            return "这家余额或额度不够了。去后台充钱，或者换一套 sk。\n（\(m)）"
+        }
         if let st = status {
             switch st {
             case 401, 403: return "sk 不对或者没权限。检查一下 sk 有没有复制全、接口地址是不是这家的。\n（\(m)）"

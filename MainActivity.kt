@@ -527,6 +527,9 @@ class APIError(val msg: String, val status: Int? = null) : Exception(msg) {
         get() {
             val m = msg
             val low = m.lowercase()
+            if (low.contains("insufficient") || low.contains("balance") || low.contains("quota")) {
+                return "这家余额或额度不够了。去后台充钱，或者换一套 sk。\n（$m）"
+            }
             if (status != null) {
                 return when (status) {
                     401, 403 -> "sk 不对或者没权限。检查一下 sk 有没有复制全、接口地址是不是这家的。\n（$m）"
@@ -3502,7 +3505,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 TextButton(onClick = { showHelp = true }) { Text("▤  说明", color = Color(0xFF007AFF)) }
                 Row(Modifier.fillMaxWidth()) {
                     Text("版本", modifier = Modifier.weight(1f))
-                    Text("1.6.41", color = Color.Gray)
+                    Text("1.6.42", color = Color.Gray)
                 }
             }
             Spacer(Modifier.height(24.dp))
