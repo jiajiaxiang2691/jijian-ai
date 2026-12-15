@@ -1896,21 +1896,38 @@ val model = store.active.model.trimmed()
 val effort = store.reasoningEffort
 
 streamJob = scope.launch {
+// 文字平滑吐出：接口一口气给一大段时先攒着，再一小截一小截往外放，
+// 积压越多放得越快，不拖慢整体，但不再整段突然蹦出来
+val lock = Any()
 var pendingContent = ""
 var pendingReasoning = ""
-var lastFlush = 0L
-fun flush(force: Boolean = false) {
-val now = System.currentTimeMillis()
-if (!force && now - lastFlush <= 120) return
-if (pendingContent.isEmpty() && pendingReasoning.isEmpty()) return
-val c = pendingContent
-val r = pendingReasoning
-pendingContent = ""
-pendingReasoning = ""
-lastFlush = now
+var streamDone = false
+val drip = scope.launch {
+while (true) {
+delay(50)
+var c = ""
+var r = ""
+var finished = false
+synchronized(lock) {
+if (pendingContent.isNotEmpty()) {
+val n = minOf(pendingContent.length, if (streamDone) maxOf(12, pendingContent.length / 2) else maxOf(3, pendingContent.length / 3))
+c = pendingContent.substring(0, n)
+pendingContent = pendingContent.substring(n)
+}
+if (pendingReasoning.isNotEmpty()) {
+val n = minOf(pendingReasoning.length, maxOf(6, pendingReasoning.length / 2))
+r = pendingReasoning.substring(0, n)
+pendingReasoning = pendingReasoning.substring(n)
+}
+finished = streamDone && pendingContent.isEmpty() && pendingReasoning.isEmpty()
+}
+if (c.isNotEmpty() || r.isNotEmpty()) {
 updateMessage(replyID) { m ->
 if (c.isNotEmpty()) m.content += c
 if (r.isNotEmpty()) m.reasoning = (m.reasoning?: "") + r
+}
+}
+if (finished) break
 }
 }
 try {
@@ -1926,16 +1943,11 @@ else "【链接 $url 没打开，可能是要登录、提取码或被网站拦�
 )
 }
 client.stream(model, history, effort) { ev ->
-// 回调在 IO 线程，攒批后切主线程刷
 when (ev) {
-is StreamEvent.Content -> pendingContent += ev.s
-is StreamEvent.Reasoning -> pendingReasoning += ev.s
+is StreamEvent.Content -> synchronized(lock) { pendingContent += ev.s }
+is StreamEvent.Reasoning -> synchronized(lock) { pendingReasoning += ev.s }
 is StreamEvent.Usage -> scope.launch { lastUsage = ev.prompt to ev.completion}
 is StreamEvent.Finish -> scope.launch { lastFinish = ev.reason}
-}
-val now = System.currentTimeMillis()
-if (now - lastFlush > 120 && (pendingContent.isNotEmpty() || pendingReasoning.isNotEmpty())) {
-scope.launch { flush()}
 }
 }
 } catch (e: CancellationException) {
@@ -1943,7 +1955,8 @@ scope.launch { flush()}
 } catch (e: Exception) {
 errorText = friendlyError(e)
 }
-flush(force = true)
+synchronized(lock) { streamDone = true }
+drip.join()
 val conv2 = store.conversation(conversationID)
 if (conv2!= null) {
 val m = conv2.messages.firstOrNull { it.id == replyID}
@@ -2737,6 +2750,7 @@ fun MessageRow(message: ChatMessage, isStreaming: Boolean, onContinue: (() -> Un
                     Box(
                         Modifier
                             .glass(20)
+                            .animateContentSize()
                             .padding(horizontal = 14.dp, vertical = 10.dp)
                     ) {
                         MarkdownText(message.content)
@@ -3383,7 +3397,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 TextButton(onClick = { showHelp = true }) { Text("▤  说明", color = Color(0xFF007AFF)) }
                 Row(Modifier.fillMaxWidth()) {
                     Text("版本", modifier = Modifier.weight(1f))
-                    Text("1.6.39", color = Color.Gray)
+                    Text("1.6.40", color = Color.Gray)
                 }
             }
             Spacer(Modifier.height(24.dp))

@@ -2115,18 +2115,47 @@ struct ChatView: View {
         let temp: Double? = nil
 
         streamTask = Task {
-            var pendingContent = ""
-            var pendingReasoning = ""
-            var lastFlush = Date.distantPast
-            @MainActor func flush(force: Bool = false) {
-                guard force || Date().timeIntervalSince(lastFlush) > 0.12 else { return }
-                guard !pendingContent.isEmpty || !pendingReasoning.isEmpty else { return }
-                let c = pendingContent, r = pendingReasoning
-                pendingContent = ""; pendingReasoning = ""
-                lastFlush = Date()
-                updateMessage(replyID) { m in
-                    if !c.isEmpty { m.content += c }
-                    if !r.isEmpty { m.reasoning = (m.reasoning ?? "") + r }
+            // 文字平滑吐出：接口一口气给一大段时，先攒着再一小截一小截往外放，
+            // 积压越多放得越快，不拖慢整体，但不再整段突然蹦出来
+            final class RevealBox {
+                var content = ""
+                var reasoning = ""
+                var done = false
+            }
+            let box = RevealBox()
+            let drip = Task { @MainActor in
+                while !box.done || !box.content.isEmpty || !box.reasoning.isEmpty {
+                    try? await Task.sleep(nanoseconds: 50_000_000)
+                    if Task.isCancelled {
+                        let c = box.content, r = box.reasoning
+                        box.content = ""; box.reasoning = ""
+                        if !c.isEmpty || !r.isEmpty {
+                            updateMessage(replyID) { m in
+                                if !c.isEmpty { m.content += c }
+                                if !r.isEmpty { m.reasoning = (m.reasoning ?? "") + r }
+                            }
+                        }
+                        break
+                    }
+                    var c = "", r = ""
+                    if !box.content.isEmpty {
+                        let n = min(box.content.count, box.done ? max(12, box.content.count / 2) : max(3, box.content.count / 3))
+                        c = String(box.content.prefix(n))
+                        box.content.removeFirst(n)
+                    }
+                    if !box.reasoning.isEmpty {
+                        let n = min(box.reasoning.count, max(6, box.reasoning.count / 2))
+                        r = String(box.reasoning.prefix(n))
+                        box.reasoning.removeFirst(n)
+                    }
+                    if !c.isEmpty || !r.isEmpty {
+                        withAnimation(.easeOut(duration: 0.25)) {
+                            updateMessage(replyID) { m in
+                                if !c.isEmpty { m.content += c }
+                                if !r.isEmpty { m.reasoning = (m.reasoning ?? "") + r }
+                            }
+                        }
+                    }
                 }
             }
             do {
@@ -2146,9 +2175,9 @@ struct ChatView: View {
                                                   reasoningEffort: settings.reasoningEffort) {
                     switch ev {
                     case .content(let s):
-                        pendingContent += s; flush()
+                        box.content += s
                     case .reasoning(let s):
-                        pendingReasoning += s; flush()
+                        box.reasoning += s
                     case .usage(let pt, let ct):
                         lastUsage = (pt, ct)
                     case .finish(let f):
@@ -2160,7 +2189,8 @@ struct ChatView: View {
             } catch {
                 errorText = friendlyError(error)
             }
-            flush(force: true)
+            box.done = true
+            await drip.value
             if let i = store.index(of: conversationID),
                let j = store.conversations[i].messages.firstIndex(where: { $0.id == replyID }) {
                 let m = store.conversations[i].messages[j]
