@@ -372,11 +372,18 @@ struct APIError: LocalizedError {
     }
 }
 
+struct ToolCall {
+    var id: String
+    var name: String
+    var arguments: String
+}
+
 enum StreamEvent {
     case content(String)
     case reasoning(String)
     case usage(prompt: Int, completion: Int)
     case finish(String)
+    case toolCalls([ToolCall])
 }
 
 func friendlyError(_ error: Error) -> String {
@@ -446,7 +453,7 @@ struct APIClient {
         return arr.compactMap { $0["id"] as? String }.sorted()
     }
 
-    func stream(model: String, messages: [[String: Any]], temperature: Double?, reasoningEffort: String = "auto") -> AsyncThrowingStream<StreamEvent, Error> {
+    func stream(model: String, messages: [[String: Any]], temperature: Double?, reasoningEffort: String = "auto", tools: [[String: Any]]? = nil) -> AsyncThrowingStream<StreamEvent, Error> {
         let client = self
         return AsyncThrowingStream { continuation in
             let task = Task {
@@ -455,6 +462,7 @@ struct APIClient {
                     r.setValue("text/event-stream", forHTTPHeaderField: "Accept")
                     var body: [String: Any] = ["model": model, "messages": messages, "stream": true, "stream_options": ["include_usage": true]]
                     if let t = temperature { body["temperature"] = t }
+                    if let tools { body["tools"] = tools; body["tool_choice"] = "auto" }
                     switch reasoningEffort {
                     case "none":
                         body["reasoning_effort"] = "none"
@@ -484,6 +492,7 @@ struct APIClient {
 
                     var gotAny = false
                     var raw = ""
+                    var toolAcc: [Int: ToolCall] = [:]
                     for try await line in bytes.lines {
                         try Task.checkCancellation()
                         let t = line.trimmingCharacters(in: .whitespaces)
@@ -514,6 +523,19 @@ struct APIClient {
                             gotAny = true
                             continuation.yield(.content(c))
                         }
+                        if let tcs = delta["tool_calls"] as? [[String: Any]] {
+                            for tc in tcs {
+                                let idx = (tc["index"] as? Int) ?? toolAcc.count
+                                var cur = toolAcc[idx] ?? ToolCall(id: "", name: "", arguments: "")
+                                if let id = tc["id"] as? String, !id.isEmpty { cur.id = id }
+                                if let fn = tc["function"] as? [String: Any] {
+                                    if let n = fn["name"] as? String, !n.isEmpty { cur.name += n }
+                                    if let a = fn["arguments"] as? String { cur.arguments += a }
+                                }
+                                toolAcc[idx] = cur
+                                gotAny = true
+                            }
+                        }
                     }
 
                     // 有些中转不支持流式，直接返回整段 JSON
@@ -524,6 +546,14 @@ struct APIClient {
                            let msg = choices.first?["message"] as? [String: Any] {
                             if let rc = msg["reasoning_content"] as? String, !rc.isEmpty { continuation.yield(.reasoning(rc)) }
                             if let c = msg["content"] as? String { continuation.yield(.content(c)) }
+                            if let tcs = msg["tool_calls"] as? [[String: Any]] {
+                                for (i, tc) in tcs.enumerated() {
+                                    let fn = (tc["function"] as? [String: Any]) ?? [:]
+                                    toolAcc[i] = ToolCall(id: (tc["id"] as? String) ?? "",
+                                                          name: (fn["name"] as? String) ?? "",
+                                                          arguments: (fn["arguments"] as? String) ?? "")
+                                }
+                            }
                             if let u = obj["usage"] as? [String: Any] {
                                 continuation.yield(.usage(prompt: (u["prompt_tokens"] as? Int) ?? 0,
                                                           completion: (u["completion_tokens"] as? Int) ?? 0))
@@ -534,6 +564,10 @@ struct APIClient {
                         } else {
                             throw APIError(message: "接口没有返回任何内容，检查一下模型名对不对")
                         }
+                    }
+                    if !toolAcc.isEmpty {
+                        let calls = toolAcc.keys.sorted().map { toolAcc[$0]! }.filter { !$0.name.isEmpty }
+                        if !calls.isEmpty { continuation.yield(.toolCalls(calls)) }
                     }
                     continuation.finish()
                 } catch {
@@ -2258,6 +2292,9 @@ streamTask = nil
         if continueFrom != nil {
             history.append(["role": "user", "content": "（上一条回答被截断了，请从断掉的地方接着往下写，不要重复已经写过的内容，也不要重新开头。）"])
         }
+        history.insert(["role": "system",
+                        "content": "你可以使用工具完成任务：打开链接、下载蓝奏云文件、生成 Excel/Word 等文件、生成图片。需要时直接调用工具，一步步做完再给最终答案；不要说你打不开链接、做不了文件。"],
+                       at: 0)
         guard !history.isEmpty else { return }
 
         let replyID: UUID
@@ -2320,35 +2357,108 @@ streamTask = nil
             }
             do {
                 var history = history
-                if let lastUserText = store.conversations[idx].messages.last(where: { $0.role == "user" })?.content {
-                    for url in LinkFetcher.urls(in: lastUserText) {
-                        if LinkFetcher.isLanzou(url) {
-                            if let content = await LinkFetcher.downloadLanzou(url, code: LinkFetcher.extractCode(in: lastUserText)) {
-                                history.append(["role": "user", "content": content])
-                            } else {
-                                history.append(["role": "user",
-                                    "content": "【蓝奏云链接 \(url.absoluteString) 没下载下来，可能是提取码不对或被拦了，请如实告诉我，不要编造文件内容】"])
+                // 工具循环：模型可以自己调 App 的能力（打开链接、下载蓝奏云、做文件、生图），
+                // App 执行完把结果喂回去，模型接着下一步，直到给出最终答案。
+                // 模型不支持工具时自动退回普通聊天（链接预抓 + 流式）。
+                var useTools = true
+                var round = 0
+                var signatures: [String: Int] = [:]
+                var totalCalls = 0
+                var statusLines: [String] = []
+                while true {
+                    round += 1
+                    var calls: [ToolCall] = []
+                    var roundText = ""
+                    do {
+                        for try await ev in client.stream(model: model, messages: history, temperature: temp,
+                                                          reasoningEffort: settings.reasoningEffort,
+                                                          tools: useTools ? AppTools.definitions : nil) {
+                            switch ev {
+                            case .content(let s):
+                                box.content += s
+                                roundText += s
+                            case .reasoning(let s):
+                                box.reasoning += s
+                            case .usage(let pt, let ct):
+                                lastUsage = (pt, ct)
+                            case .finish(let f):
+                                lastFinish = f
+                            case .toolCalls(let tc):
+                                calls = tc
                             }
-                        } else if let page = await LinkFetcher.fetchText(url) {
-                            history.append(["role": "user",
-                                "content": "【我打开了链接 \(url.absoluteString)，网页内容如下，请根据它回答】\n\(page)"])
-                        } else {
-                            history.append(["role": "user",
-                                "content": "【链接 \(url.absoluteString) 没打开，可能是要登录、提取码或被网站拦了，请如实告诉我，不要编造内容】"])
                         }
+                    } catch {
+                        // 第一轮就因为工具被拒：退回普通聊天再来一遍，不报错卡死
+                        let msg = "\(error)".lowercased()
+                        if useTools && round == 1 && calls.isEmpty && roundText.isEmpty
+                            && (msg.contains("tool") || msg.contains("function")
+                                || msg.contains("unsupported") || msg.contains("400")) {
+                            useTools = false
+                            if let lastUserText = store.conversations[idx].messages.last(where: { $0.role == "user" })?.content {
+                                for url in LinkFetcher.urls(in: lastUserText) {
+                                    if LinkFetcher.isLanzou(url) {
+                                        if let content = await LinkFetcher.downloadLanzou(url, code: LinkFetcher.extractCode(in: lastUserText)) {
+                                            history.append(["role": "user", "content": content])
+                                        } else {
+                                            history.append(["role": "user",
+                                                "content": "【蓝奏云链接 \(url.absoluteString) 没下载下来，可能是提取码不对或被拦了，请如实告诉我，不要编造文件内容】"])
+                                        }
+                                    } else if let page = await LinkFetcher.fetchText(url) {
+                                        history.append(["role": "user",
+                                            "content": "【我打开了链接 \(url.absoluteString)，网页内容如下，请根据它回答】\n\(page)"])
+                                    } else {
+                                        history.append(["role": "user",
+                                            "content": "【链接 \(url.absoluteString) 没打开，可能是要登录、提取码或被网站拦了，请如实告诉我，不要编造内容】"])
+                                    }
+                                }
+                            }
+                            continue
+                        }
+                        throw error
                     }
-                }
-                for try await ev in client.stream(model: model, messages: history, temperature: temp,
-                                                  reasoningEffort: settings.reasoningEffort) {
-                    switch ev {
-                    case .content(let s):
-                        box.content += s
-                    case .reasoning(let s):
-                        box.reasoning += s
-                    case .usage(let pt, let ct):
-                        lastUsage = (pt, ct)
-                    case .finish(let f):
-                        lastFinish = f
+                    if calls.isEmpty { break }
+                    if round >= 8 || totalCalls >= 12 {
+                        box.content += "\n\n（已经做了很多步了，先停在这里。上面是目前的结果，你让我继续我再接着做。）"
+                        break
+                    }
+                    // 卡死检测：同一步反复来没进展就停
+                    var stuck = false
+                    for c in calls {
+                        let sig = c.name + "|" + c.arguments
+                        signatures[sig, default: 0] += 1
+                        if signatures[sig]! >= 3 { stuck = true }
+                    }
+                    if stuck {
+                        box.content += "\n\n（同一步反复试了几次没进展，我先停了。你换个说法或补充信息，我再继续。）"
+                        break
+                    }
+                    totalCalls += calls.count
+                    history.append(["role": "assistant", "content": roundText,
+                                    "tool_calls": calls.enumerated().map { i, c in
+                                        ["id": c.id.isEmpty ? "call_\(round)_\(i)" : c.id,
+                                         "type": "function",
+                                         "function": ["name": c.name, "arguments": c.arguments]] as [String: Any]
+                                    }])
+                    for (i, c) in calls.enumerated() {
+                        let label = AppTools.label(name: c.name, arguments: c.arguments)
+                        statusLines.append("🔧 " + label)
+                        let status = statusLines.joined(separator: "\n") + "\n\n"
+                        updateMessage(replyID) { m in
+                            if !m.content.hasPrefix("🔧") { m.content = status + m.content }
+                            else if let r = m.content.range(of: "\n\n") {
+                                m.content = status + String(m.content[r.upperBound...])
+                            }
+                        }
+                        let result = await AppTools.execute(name: c.name, arguments: c.arguments,
+                                                            settings: settings) { att, img in
+                            updateMessage(replyID) { m in
+                                if let att { m.attachments = (m.attachments ?? []) + [att] }
+                                if let img { m.images = (m.images ?? []) + [img] }
+                            }
+                        }
+                        history.append(["role": "tool",
+                                        "tool_call_id": c.id.isEmpty ? "call_\(round)_\(i)" : c.id,
+                                        "content": String(result.prefix(30000))])
                     }
                 }
             } catch is CancellationError {
@@ -2372,6 +2482,106 @@ streamTask = nil
     }
 }
 
+
+/// App 工具：模型在聊天里能自己调用的能力，执行结果喂回模型继续下一步
+enum AppTools {
+    static var definitions: [[String: Any]] {
+        func tool(_ name: String, _ desc: String, _ props: [String: Any], _ required: [String]) -> [String: Any] {
+            ["type": "function",
+             "function": ["name": name, "description": desc,
+                          "parameters": ["type": "object", "properties": props, "required": required]]]
+        }
+        func str(_ desc: String) -> [String: Any] { ["type": "string", "description": desc] }
+        return [
+            tool("fetch_url", "打开一个链接，抓取网页正文。用户给了链接、或需要看网页内容时用。动态加载的页面会自动读它的数据接口。",
+                 ["url": str("要打开的完整链接")], ["url"]),
+            tool("download_lanzou", "下载蓝奏云分享链接的文件并解开读取内容（脚本、文本等）。用户给蓝奏云链接时用。",
+                 ["url": str("蓝奏云分享链接"), "code": str("提取码，没有就留空")], ["url"]),
+            tool("generate_file", "生成一个真文件发给用户（Excel/Word/CSV/txt/Markdown）。用户要文件、或内容适合做成文件时用。Excel/CSV 的 content 给 CSV 文本（第一行表头）；Word/txt/Markdown 给正文，第一行标题。",
+                 ["kind": str("xlsx、docx、csv、txt、md 之一"),
+                  "filename": str("文件名，不带扩展名"),
+                  "content": str("文件内容")], ["kind", "content"]),
+            tool("generate_image", "生成一张图片发给用户。",
+                 ["prompt": str("图片描述"), "size": str("1024x1024、1536x1024 或 1024x1536，可不填")], ["prompt"]),
+            tool("current_time", "获取当前日期时间。", [:], []),
+        ]
+    }
+
+    static func label(name: String, arguments: String) -> String {
+        let args = parse(arguments)
+        switch name {
+        case "fetch_url": return "打开链接 \((args["url"] as? String) ?? "")"
+        case "download_lanzou": return "下载蓝奏云文件"
+        case "generate_file": return "生成文件 \((args["filename"] as? String) ?? "").\((args["kind"] as? String) ?? "")"
+        case "generate_image": return "生成图片"
+        case "current_time": return "看当前时间"
+        default: return name
+        }
+    }
+
+    private static func parse(_ arguments: String) -> [String: Any] {
+        guard let d = arguments.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return [:] }
+        return obj
+    }
+
+    @MainActor
+    static func execute(name: String, arguments: String, settings: AppSettings,
+                        attach: (Attachment?, Data?) -> Void) async -> String {
+        let args = parse(arguments)
+        switch name {
+        case "fetch_url":
+            guard let raw = args["url"] as? String, let url = URL(string: raw) else {
+                return "链接不对，打不开。"
+            }
+            if LinkFetcher.isLanzou(url) {
+                if let c = await LinkFetcher.downloadLanzou(url, code: args["code"] as? String) { return c }
+                return "蓝奏云链接没下载下来，可能是要提取码或被拦了。"
+            }
+            if let page = await LinkFetcher.fetchText(url) { return page }
+            return "链接没打开，可能是要登录或被网站拦了。不要编造内容，如实告诉用户。"
+        case "download_lanzou":
+            guard let raw = args["url"] as? String, let url = URL(string: raw) else {
+                return "链接不对。"
+            }
+            if let c = await LinkFetcher.downloadLanzou(url, code: args["code"] as? String) { return c }
+            return "没下载下来，可能是提取码不对或被拦了。不要编造内容。"
+        case "generate_file":
+            let kind = (args["kind"] as? String) ?? "docx"
+            let content = (args["content"] as? String) ?? ""
+            let title = (args["filename"] as? String) ?? "汇总文件"
+            guard let f = FileGen.build(kind: kind, title: title, modelText: content) else {
+                return "文件没做出来，内容太少或格式不对。"
+            }
+            attach(Attachment(name: f.name, kind: "genfile", fileData: f.data), nil)
+            return "文件 \(f.name) 已生成并发出，用户点聊天里的文件卡片就能分享保存。回复时简单告诉用户文件做好了，不要再把全部内容重复一遍。"
+        case "generate_image":
+            let prompt = (args["prompt"] as? String) ?? ""
+            let size = (args["size"] as? String) ?? "1024x1024"
+            let ip = settings.imageProvider
+            let chosen = (ip.imageModel ?? "").trimmed
+            if ImageModelPicker.keywords.contains(where: { chosen.lowercased().contains($0) }) {
+                let client = APIClient(baseURL: ip.baseURL, apiKey: settings.key(for: ip))
+                if let data = try? await client.generateImage(model: chosen, prompt: prompt, size: size) {
+                    attach(nil, data)
+                    return "图片已生成并发出。"
+                }
+            }
+            if let data = await FreeImage.fetch(prompt: prompt, size: size) {
+                attach(nil, data)
+                return "图片已生成并发出（免费图源）。"
+            }
+            return "图片没生成出来，如实告诉用户。"
+        case "current_time":
+            let f = DateFormatter()
+            f.dateFormat = "yyyy-MM-dd HH:mm EEEE"
+            f.locale = Locale(identifier: "zh_CN")
+            return f.string(from: Date())
+        default:
+            return "没有这个工具。"
+        }
+    }
+}
 
 /// 生成文件：模型只负责出内容（CSV 或正文），App 在本地打包成 xlsx/docx/csv/txt 真文件
 enum FileGen {
@@ -3226,7 +3436,7 @@ struct HelpView: View {
                     Text("聊天")
                 }
                 Section {
-                    Text("点输入框左边的 + ：发照片让 AI 看图；发视频会截取画面给 AI 看，自己发的视频点开能播放；发文件可以读文本、PDF、Word、Excel、PPT 里的文字。想要文件直接打字说「给我一个 Excel」「生成一个 Word 文档」，App 会把内容打包成真文件发给你，点文件卡片就能分享保存。")
+                    Text("点输入框左边的 + ：发照片让 AI 看图；发视频会截取画面给 AI 看，自己发的视频点开能播放；发文件可以读文本、PDF、Word、Excel、PPT 里的文字。想要文件直接打字说「给我一个 Excel」「生成一个 Word 文档」，App 会把内容打包成真文件发给你，点文件卡片就能分享保存。复杂任务它会自己一步步做：打开链接、下载文件、整理成 Excel 一气呵成，聊天里能看到它正在做哪一步（模型不支持工具时自动退回普通聊天）。")
                 } header: {
                     Text("发图片、视频、文件")
                 }

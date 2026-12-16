@@ -576,6 +576,7 @@ sealed class StreamEvent {
     data class Reasoning(val s: String) : StreamEvent()
     data class Usage(val prompt: Int, val completion: Int) : StreamEvent()
     data class Finish(val reason: String) : StreamEvent()
+    data class ToolCalls(val calls: List<ToolCall>) : StreamEvent()
 }
 
 class APIClient(val baseURL: String, val apiKey: String) {
@@ -655,6 +656,7 @@ class APIClient(val baseURL: String, val apiKey: String) {
         model: String,
         messages: JSONArray,
         reasoningEffort: String = "auto",
+        tools: JSONArray? = null,
         onEvent: (StreamEvent) -> Unit
     ) = withContext(Dispatchers.IO) {
         val body = JSONObject()
@@ -662,6 +664,10 @@ class APIClient(val baseURL: String, val apiKey: String) {
             .put("messages", messages)
             .put("stream", true)
             .put("stream_options", JSONObject().put("include_usage", true))
+        if (tools != null) {
+            body.put("tools", tools)
+            body.put("tool_choice", "auto")
+        }
         when (reasoningEffort) {
             "none" -> {
                 body.put("reasoning_effort", "none")
@@ -688,6 +694,7 @@ class APIClient(val baseURL: String, val apiKey: String) {
             }
             var gotAny = false
             val raw = StringBuilder()
+            val toolAcc = mutableMapOf<Int, ToolCall>()
             BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { reader ->
                 while (true) {
                     val line = reader.readLine() ?: break
@@ -726,6 +733,19 @@ class APIClient(val baseURL: String, val apiKey: String) {
                         gotAny = true
                         onEvent(StreamEvent.Content(c))
                     }
+                    delta.optJSONArray("tool_calls")?.let { tcs ->
+                        for (j in 0 until tcs.length()) {
+                            val tc = tcs.optJSONObject(j) ?: continue
+                            val idx = if (tc.has("index")) tc.optInt("index") else toolAcc.size
+                            val cur = toolAcc.getOrPut(idx) { ToolCall("", "", "") }
+                            tc.optString("id").takeIf { it.isNotEmpty() }?.let { cur.id = it }
+                            tc.optJSONObject("function")?.let { fn ->
+                                cur.name += fn.optString("name")
+                                cur.arguments += fn.optString("arguments")
+                            }
+                            gotAny = true
+                        }
+                    }
                 }
             }
             // 有些中转不支持流式，直接返回整段 JSON
@@ -742,6 +762,14 @@ class APIClient(val baseURL: String, val apiKey: String) {
                         ?.let { onEvent(StreamEvent.Reasoning(it)) }
                     msg.optString("content").takeIf { it.isNotEmpty() }
                         ?.let { onEvent(StreamEvent.Content(it)) }
+                    msg.optJSONArray("tool_calls")?.let { tcs ->
+                        for (j in 0 until tcs.length()) {
+                            val tc = tcs.optJSONObject(j) ?: continue
+                            val fn = tc.optJSONObject("function")
+                            toolAcc[j] = ToolCall(tc.optString("id"),
+                                fn?.optString("name") ?: "", fn?.optString("arguments") ?: "")
+                        }
+                    }
                     obj.optJSONObject("usage")?.let { u ->
                         onEvent(StreamEvent.Usage(u.optInt("prompt_tokens", 0), u.optInt("completion_tokens", 0)))
                     }
@@ -753,6 +781,8 @@ class APIClient(val baseURL: String, val apiKey: String) {
                     throw APIError("接口没有返回任何内容，检查一下模型名对不对")
                 }
             }
+            val calls = toolAcc.keys.sorted().map { toolAcc[it]!! }.filter { it.name.isNotEmpty() }
+            if (calls.isNotEmpty()) onEvent(StreamEvent.ToolCalls(calls))
         } finally {
             conn.disconnect()
         }
@@ -1165,6 +1195,105 @@ fun TypingDots() {
 
 // 打开链接：抓网页正文塞给模型（模型本身没有浏览器）
 /// 生成文件：模型只负责出内容（CSV 或正文），App 在本地打包成 xlsx/docx/csv/txt 真文件
+data class ToolCall(var id: String, var name: String, var arguments: String)
+
+/// App 工具：模型在聊天里能自己调用的能力，执行结果喂回模型继续下一步
+object AppTools {
+    fun definitions(): JSONArray {
+        fun tool(name: String, desc: String, props: JSONObject, required: List<String>): JSONObject {
+            val params = JSONObject().put("type", "object").put("properties", props)
+                .put("required", JSONArray(required))
+            return JSONObject().put("type", "function")
+                .put("function", JSONObject().put("name", name).put("description", desc).put("parameters", params))
+        }
+        fun str(desc: String) = JSONObject().put("type", "string").put("description", desc)
+        return JSONArray()
+            .put(tool("fetch_url", "打开一个链接，抓取网页正文。用户给了链接、或需要看网页内容时用。动态加载的页面会自动读它的数据接口。",
+                JSONObject().put("url", str("要打开的完整链接")), listOf("url")))
+            .put(tool("download_lanzou", "下载蓝奏云分享链接的文件并解开读取内容（脚本、文本等）。用户给蓝奏云链接时用。",
+                JSONObject().put("url", str("蓝奏云分享链接")).put("code", str("提取码，没有就留空")), listOf("url")))
+            .put(tool("generate_file", "生成一个真文件发给用户（Excel/Word/CSV/txt/Markdown）。用户要文件、或内容适合做成文件时用。Excel/CSV 的 content 给 CSV 文本（第一行表头）；Word/txt/Markdown 给正文，第一行标题。",
+                JSONObject().put("kind", str("xlsx、docx、csv、txt、md 之一"))
+                    .put("filename", str("文件名，不带扩展名"))
+                    .put("content", str("文件内容")), listOf("kind", "content")))
+            .put(tool("generate_image", "生成一张图片发给用户。",
+                JSONObject().put("prompt", str("图片描述")).put("size", str("1024x1024、1536x1024 或 1024x1536，可不填")), listOf("prompt")))
+            .put(tool("current_time", "获取当前日期时间。", JSONObject(), emptyList()))
+    }
+
+    fun label(name: String, arguments: String): String {
+        val args = parse(arguments)
+        return when (name) {
+            "fetch_url" -> "打开链接 ${args.optString("url")}"
+            "download_lanzou" -> "下载蓝奏云文件"
+            "generate_file" -> "生成文件 ${args.optString("filename")}.${args.optString("kind")}"
+            "generate_image" -> "生成图片"
+            "current_time" -> "看当前时间"
+            else -> name
+        }
+    }
+
+    private fun parse(arguments: String): JSONObject =
+        try { JSONObject(arguments) } catch (e: Exception) { JSONObject() }
+
+    suspend fun execute(name: String, arguments: String, store: Store,
+                        attach: (Attachment?, String?) -> Unit): String {
+        val args = parse(arguments)
+        return when (name) {
+            "fetch_url" -> {
+                val url = args.optString("url")
+                if (url.isEmpty()) "链接不对，打不开。"
+                else if (LinkFetcher.isLanzou(url)) {
+                    withContext(Dispatchers.IO) { LinkFetcher.downloadLanzou(url, args.optString("code")) }
+                        ?: "蓝奏云链接没下载下来，可能是要提取码或被拦了。"
+                } else {
+                    withContext(Dispatchers.IO) { LinkFetcher.fetchText(url) }
+                        ?: "链接没打开，可能是要登录或被网站拦了。不要编造内容，如实告诉用户。"
+                }
+            }
+            "download_lanzou" -> {
+                val url = args.optString("url")
+                if (url.isEmpty()) "链接不对。"
+                else withContext(Dispatchers.IO) { LinkFetcher.downloadLanzou(url, args.optString("code")) }
+                    ?: "没下载下来，可能是提取码不对或被拦了。不要编造内容。"
+            }
+            "generate_file" -> {
+                val kind = args.optString("kind").ifEmpty { "docx" }
+                val f = FileGen.build(kind, args.optString("filename").ifEmpty { "汇总文件" },
+                                      args.optString("content"))
+                if (f == null) "文件没做出来，内容太少或格式不对。"
+                else {
+                    attach(Attachment(name = f.first, kind = "genfile",
+                        fileData = Base64.encodeToString(f.second, Base64.NO_WRAP)), null)
+                    "文件 ${f.first} 已生成并发出，用户点聊天里的文件卡片就能分享保存。回复时简单告诉用户文件做好了，不要再把全部内容重复一遍。"
+                }
+            }
+            "generate_image" -> {
+                val prompt = args.optString("prompt")
+                val size = args.optString("size").ifEmpty { "1024x1024" }
+                val ip = store.imageProvider
+                val chosen = (ip.imageModel ?: "").trimmed()
+                var data: ByteArray? = null
+                if (ImageModelPicker.keywords.any { chosen.lowercase().contains(it) }) {
+                    data = try {
+                        APIClient(ip.baseURL, store.keyFor(ip).trimmed()).generateImage(chosen, prompt, size)
+                    } catch (e: Exception) { null }
+                }
+                if (data == null) data = withContext(Dispatchers.IO) { FreeImage.fetch(prompt, size) }
+                if (data != null) {
+                    attach(null, Base64.encodeToString(data, Base64.NO_WRAP))
+                    "图片已生成并发出。"
+                } else "图片没生成出来，如实告诉用户。"
+            }
+            "current_time" -> {
+                val f = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm EEEE", java.util.Locale.CHINA)
+                f.format(java.util.Date())
+            }
+            else -> "没有这个工具。"
+        }
+    }
+}
+
 object FileGen {
 fun kind(text: String): String? {
 val t = text.trimmed()
@@ -2155,7 +2284,7 @@ val HELP_SECTIONS = listOf(
     "第一次使用" to "点右上角齿轮进设置 → 添加服务商，填名字、sk（API Key）、接口地址，保存。再选聊天模型：点「获取模型列表」从列表里选，或手填模型名。回到聊天页就能聊了。",
     "服务商" to "可以存多套 sk。设置里点一套就切换，聊天页右上角也能切。点铅笔编辑名字、sk 和接口地址，左滑可以删。接口地址填中转站域名就行，App 会自动补全。",
     "聊天" to "回复是流式的，思考过程可以点开看。长按文字可以选中复制，自己发的也能选。退出聊天页面不会中断回复，回来就能看到。键盘开着时点一下聊天背景，键盘自动收起。",
-    "发图片、视频、文件" to "点输入框左边的 + ：发照片让 AI 看图；发视频会截取画面给 AI 看，自己发的视频点开能播放；发文件可以读文本、PDF、Word、Excel、PPT 里的文字。想要文件直接打字说「给我一个 Excel」「生成一个 Word 文档」，App 会把内容打包成真文件发给你，点文件卡片就能分享保存。",
+    "发图片、视频、文件" to "点输入框左边的 + ：发照片让 AI 看图；发视频会截取画面给 AI 看，自己发的视频点开能播放；发文件可以读文本、PDF、Word、Excel、PPT 里的文字。想要文件直接打字说「给我一个 Excel」「生成一个 Word 文档」，App 会把内容打包成真文件发给你，点文件卡片就能分享保存。复杂任务它会自己一步步做：打开链接、下载文件、整理成 Excel 一气呵成，聊天里能看到它正在做哪一步（模型不支持工具时自动退回普通聊天）。",
     "打开链接" to "直接把链接发给 AI，App 会先打开网页把内容读给它，再回答你。需要提取码的下载页只能读到页面信息，下不了文件。",
     "生成图片" to "不用点按钮，直接打字说「生成一张图片：粉色的小猪」，App 自动在所有服务商里找能生图的模型。生成好的图片长按可以保存到相册和分享。sk 生不了图时 App 会自动换免费图源给你弄一张，不会让你空手。",
     "生成视频" to "直接打字说「生成一个视频：海边日落」，App 自动在所有服务商里找能生视频的模型。想指定规格写在话里，比如「横屏，15 秒」，不写默认竖屏 10 秒。附一张图再说生成视频，那张图会作首帧。生成好的视频点开播放，可以保存和分享。没有可用视频模型时，App 会直接回复「没有可用的视频模型」。",
@@ -2261,6 +2390,14 @@ JSONObject().put("role", "system")
 }
 history.put(p)
 }
+run {
+val withTools = JSONArray()
+withTools.put(JSONObject().put("role", "system")
+.put("content", "你可以使用工具完成任务：打开链接、下载蓝奏云文件、生成 Excel/Word 等文件、生成图片。需要时直接调用工具，一步步做完再给最终答案；不要说你打不开链接、做不了文件。"))
+for (i in 0 until history.length()) withTools.put(history.get(i))
+while (history.length() > 0) history.remove(0)
+for (i in 0 until withTools.length()) history.put(withTools.get(i))
+}
 if (continueFrom!= null) {
 history.put(
 JSONObject().put("role", "user")
@@ -2319,33 +2456,94 @@ if (finished) break
 }
 }
 try {
+// 工具循环：模型可以自己调 App 的能力，执行完喂回去继续，直到最终答案；
+// 模型不支持工具时自动退回普通聊天（链接预抓 + 流式），不报错卡死
+var useTools = true
+var round = 0
+val signatures = mutableMapOf<String, Int>()
+var totalCalls = 0
+val statusLines = mutableListOf<String>()
+while (true) {
+round += 1
+var calls: List<ToolCall> = emptyList()
+val roundText = StringBuilder()
+try {
+client.stream(model, history, effort, if (useTools) AppTools.definitions() else null) { ev ->
+when (ev) {
+is StreamEvent.Content -> { synchronized(lock) { pendingContent += ev.s }; roundText.append(ev.s) }
+is StreamEvent.Reasoning -> synchronized(lock) { pendingReasoning += ev.s }
+is StreamEvent.Usage -> scope.launch { lastUsage = ev.prompt to ev.completion }
+is StreamEvent.Finish -> scope.launch { lastFinish = ev.reason }
+is StreamEvent.ToolCalls -> calls = ev.calls
+}
+}
+} catch (e: CancellationException) {
+throw e
+} catch (e: Exception) {
+val msg = (e.message ?: "").lowercase()
+if (useTools && round == 1 && calls.isEmpty() && roundText.isEmpty() &&
+(msg.contains("tool") || msg.contains("function") || msg.contains("unsupported") || msg.contains("400"))) {
+useTools = false
 val lastUserText = conv.messages.lastOrNull { it.role == "user" }?.content ?: ""
 for (url in LinkFetcher.urls(lastUserText)) {
 if (LinkFetcher.isLanzou(url)) {
 val content = withContext(Dispatchers.IO) { LinkFetcher.downloadLanzou(url, LinkFetcher.extractCode(lastUserText)) }
-history.put(
-JSONObject().put("role", "user").put(
-"content",
-content ?: "【蓝奏云链接 $url 没下载下来，可能是提取码不对或被拦了，请如实告诉我，不要编造文件内容】"
-)
-)
+history.put(JSONObject().put("role", "user").put("content",
+content ?: "【蓝奏云链接 $url 没下载下来，可能是提取码不对或被拦了，请如实告诉我，不要编造文件内容】"))
 continue
 }
 val page = withContext(Dispatchers.IO) { LinkFetcher.fetchText(url) }
-history.put(
-JSONObject().put("role", "user").put(
-"content",
+history.put(JSONObject().put("role", "user").put("content",
 if (page != null) "【我打开了链接 $url，网页内容如下，请根据它回答】\n$page"
-else "【链接 $url 没打开，可能是要登录、提取码或被网站拦了，请如实告诉我，不要编造内容】"
-)
-)
+else "【链接 $url 没打开，可能是要登录、提取码或被网站拦了，请如实告诉我，不要编造内容】"))
 }
-client.stream(model, history, effort) { ev ->
-when (ev) {
-is StreamEvent.Content -> synchronized(lock) { pendingContent += ev.s }
-is StreamEvent.Reasoning -> synchronized(lock) { pendingReasoning += ev.s }
-is StreamEvent.Usage -> scope.launch { lastUsage = ev.prompt to ev.completion}
-is StreamEvent.Finish -> scope.launch { lastFinish = ev.reason}
+continue
+}
+throw e
+}
+if (calls.isEmpty()) break
+if (round >= 8 || totalCalls >= 12) {
+synchronized(lock) { pendingContent += "\n\n（已经做了很多步了，先停在这里。上面是目前的结果，你让我继续我再接着做。）" }
+break
+}
+var stuck = false
+for (c in calls) {
+val sig = c.name + "|" + c.arguments
+signatures[sig] = (signatures[sig] ?: 0) + 1
+if ((signatures[sig] ?: 0) >= 3) stuck = true
+}
+if (stuck) {
+synchronized(lock) { pendingContent += "\n\n（同一步反复试了几次没进展，我先停了。你换个说法或补充信息，我再继续。）" }
+break
+}
+totalCalls += calls.size
+val tcArr = JSONArray()
+calls.forEachIndexed { i, c ->
+tcArr.put(JSONObject()
+.put("id", c.id.ifEmpty { "call_${round}_$i" })
+.put("type", "function")
+.put("function", JSONObject().put("name", c.name).put("arguments", c.arguments)))
+}
+history.put(JSONObject().put("role", "assistant").put("content", roundText.toString()).put("tool_calls", tcArr))
+for ((i, c) in calls.withIndex()) {
+statusLines.add("🔧 " + AppTools.label(c.name, c.arguments))
+val status = statusLines.joinToString("\n") + "\n\n"
+updateMessage(replyID) { m ->
+if (!m.content.startsWith("🔧")) m.content = status + m.content
+else {
+val cut = m.content.indexOf("\n\n")
+if (cut >= 0) m.content = status + m.content.substring(cut + 2)
+}
+}
+val result = AppTools.execute(c.name, c.arguments, store) { att, img ->
+updateMessage(replyID) { m ->
+if (att != null) m.attachments = (m.attachments ?: emptyList()) + att
+if (img != null) m.images = (m.images ?: emptyList()) + img
+}
+}
+history.put(JSONObject().put("role", "tool")
+.put("tool_call_id", c.id.ifEmpty { "call_${round}_$i" })
+.put("content", result.take(30000)))
 }
 }
 } catch (e: CancellationException) {
@@ -3910,7 +4108,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 TextButton(onClick = { showHelp = true }) { Text("▤  说明", color = Color(0xFF007AFF)) }
                 Row(Modifier.fillMaxWidth()) {
                     Text("版本", modifier = Modifier.weight(1f))
-                    Text("1.6.50", color = Color.Gray)
+                    Text("1.6.51", color = Color.Gray)
                 }
             }
             Spacer(Modifier.height(24.dp))
