@@ -1224,7 +1224,7 @@ object AppTools {
     fun label(name: String, arguments: String): String {
         val args = parse(arguments)
         return when (name) {
-            "fetch_url" -> "打开链接 ${args.optString("url")}"
+            "fetch_url" -> "打开链接 " + (try { java.net.URL(args.optString("url")).host } catch (e: Exception) { "" })
             "download_lanzou" -> "下载蓝奏云文件"
             "generate_file" -> "生成文件 ${args.optString("filename")}.${args.optString("kind")}"
             "generate_image" -> "生成图片"
@@ -2393,7 +2393,7 @@ history.put(p)
 run {
 val withTools = JSONArray()
 withTools.put(JSONObject().put("role", "system")
-.put("content", "你可以使用工具完成任务：打开链接、下载蓝奏云文件、生成 Excel/Word 等文件、生成图片。需要时直接调用工具，一步步做完再给最终答案；不要说你打不开链接、做不了文件。"))
+.put("content", "你可以使用工具完成任务：打开链接、下载蓝奏云文件、生成 Excel/Word 等文件、生成图片。只在用户的要求确实需要时才用工具（比如给了链接、要文件、要查东西）；普通聊天、简单问题直接回答，不要自己去搜、不要打开用户没给的链接。需要时一步步做完再给最终答案；不要说你打不开链接、做不了文件。"))
 for (i in 0 until history.length()) withTools.put(history.get(i))
 while (history.length() > 0) history.remove(0)
 for (i in 0 until withTools.length()) history.put(withTools.get(i))
@@ -2502,7 +2502,7 @@ continue
 throw e
 }
 if (calls.isEmpty()) break
-if (round >= 8 || totalCalls >= 12) {
+if (round >= 6 || totalCalls >= 10) {
 synchronized(lock) { pendingContent += "\n\n（已经做了很多步了，先停在这里。上面是目前的结果，你让我继续我再接着做。）" }
 break
 }
@@ -2543,7 +2543,7 @@ if (img != null) m.images = (m.images ?: emptyList()) + img
 }
 history.put(JSONObject().put("role", "tool")
 .put("tool_call_id", c.id.ifEmpty { "call_${round}_$i" })
-.put("content", result.take(30000)))
+.put("content", result.take(12000)))
 }
 }
 } catch (e: CancellationException) {
@@ -4108,7 +4108,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 TextButton(onClick = { showHelp = true }) { Text("▤  说明", color = Color(0xFF007AFF)) }
                 Row(Modifier.fillMaxWidth()) {
                     Text("版本", modifier = Modifier.weight(1f))
-                    Text("1.6.51", color = Color.Gray)
+                    Text("1.6.52", color = Color.Gray)
                 }
             }
             Spacer(Modifier.height(24.dp))

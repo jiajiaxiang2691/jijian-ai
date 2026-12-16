@@ -2293,7 +2293,7 @@ streamTask = nil
             history.append(["role": "user", "content": "（上一条回答被截断了，请从断掉的地方接着往下写，不要重复已经写过的内容，也不要重新开头。）"])
         }
         history.insert(["role": "system",
-                        "content": "你可以使用工具完成任务：打开链接、下载蓝奏云文件、生成 Excel/Word 等文件、生成图片。需要时直接调用工具，一步步做完再给最终答案；不要说你打不开链接、做不了文件。"],
+                        "content": "你可以使用工具完成任务：打开链接、下载蓝奏云文件、生成 Excel/Word 等文件、生成图片。只在用户的要求确实需要时才用工具（比如给了链接、要文件、要查东西）；普通聊天、简单问题直接回答，不要自己去搜、不要打开用户没给的链接。需要时一步步做完再给最终答案；不要说你打不开链接、做不了文件。"],
                        at: 0)
         guard !history.isEmpty else { return }
 
@@ -2417,7 +2417,7 @@ streamTask = nil
                         throw error
                     }
                     if calls.isEmpty { break }
-                    if round >= 8 || totalCalls >= 12 {
+                    if round >= 6 || totalCalls >= 10 {
                         box.content += "\n\n（已经做了很多步了，先停在这里。上面是目前的结果，你让我继续我再接着做。）"
                         break
                     }
@@ -2458,7 +2458,7 @@ streamTask = nil
                         }
                         history.append(["role": "tool",
                                         "tool_call_id": c.id.isEmpty ? "call_\(round)_\(i)" : c.id,
-                                        "content": String(result.prefix(30000))])
+                                        "content": String(result.prefix(12000))])
                     }
                 }
             } catch is CancellationError {
@@ -2510,7 +2510,7 @@ enum AppTools {
     static func label(name: String, arguments: String) -> String {
         let args = parse(arguments)
         switch name {
-        case "fetch_url": return "打开链接 \((args["url"] as? String) ?? "")"
+        case "fetch_url": return "打开链接 " + (URL(string: (args["url"] as? String) ?? "")?.host ?? "")
         case "download_lanzou": return "下载蓝奏云文件"
         case "generate_file": return "生成文件 \((args["filename"] as? String) ?? "").\((args["kind"] as? String) ?? "")"
         case "generate_image": return "生成图片"
