@@ -168,7 +168,8 @@ val kind: String, // "file" 或 "video"
 val text: String? = null,
 val frames: List<String>? = null, // base64 jpeg
 val note: String? = null,
-val videoFile: String? = null // 自己发的视频原文件（filesDir/videos 下文件名）
+val videoFile: String? = null, // 自己发的视频原文件（filesDir/videos 下文件名）
+val fileData: String? = null // App 生成的文件 base64，点卡片分享保存
 )
 
 data class ChatMessage(
@@ -177,7 +178,7 @@ val role: String,
 var content: String,
 var reasoning: String? = null,
 var images: List<String>? = null, // base64 jpeg
-val attachments: List<Attachment>? = null,
+var attachments: List<Attachment>? = null,
 var videoFile: String? = null,
 val date: Long = System.currentTimeMillis()
 ) {
@@ -1163,6 +1164,165 @@ fun TypingDots() {
 
 
 // 打开链接：抓网页正文塞给模型（模型本身没有浏览器）
+/// 生成文件：模型只负责出内容（CSV 或正文），App 在本地打包成 xlsx/docx/csv/txt 真文件
+object FileGen {
+fun kind(text: String): String? {
+val t = text.trimmed()
+if (t.isEmpty()) return null
+val verb = "(给我|发给我|生成|导出|做成|整理成|转换成|转成|做一个|做个|要一个|来一个|给我一个|给我做)"
+val kinds = listOf(
+"xlsx" to "(?i)(excel|xlsx|表格文件)",
+"docx" to "(?i)(word|docx)",
+"csv" to "(?i)csv",
+"md" to "(?i)(markdown|md文件)",
+"txt" to "(txt|文本文件|记事本)"
+)
+for ((kind, pat) in kinds) {
+if (Regex(verb + "[^，。,.]{0,10}" + pat).containsMatchIn(t) ||
+Regex(pat + "[^，。,.]{0,6}(给我|发给我|导出|生成)").containsMatchIn(t)) return kind
+}
+if (Regex("(给我|发给我)(一个|一份)?文件").containsMatchIn(t)) return "docx"
+return null
+}
+
+fun instruction(kind: String): String = when (kind) {
+"xlsx", "csv" -> "把上面对话里用户要的内容整理成一张表。只输出 CSV 内容本身，第一行是表头，不要任何解释、不要代码块标记、不要说你做不了文件。字段里有逗号或换行时用英文双引号把字段包起来。内容要完整，不要省略行。"
+"md" -> "把上面对话里用户要的内容写成 Markdown 文档。只输出文档本身，不要任何解释、不要代码块标记、不要说你做不了文件。第一行用 # 写标题。"
+"txt" -> "把上面对话里用户要的内容写成纯文本。只输出文本本身，不要任何解释、不要代码块标记、不要说你做不了文件。第一行是标题。"
+else -> "把上面对话里用户要的内容写成一篇文档。只输出文档正文本身，不要任何解释、不要代码块标记、不要说你做不了文件。第一行是标题，段落之间空一行；如果是表格内容，每行用制表符或空格分隔列。"
+}
+
+fun build(kind: String, title: String, modelText: String): Pair<String, ByteArray>? {
+var text = modelText.trim()
+if (text.startsWith("```")) {
+text = text.replace(Regex("^```[a-zA-Z]*\\n?"), "")
+if (text.endsWith("```")) text = text.dropLast(3)
+text = text.trim()
+}
+if (text.length < 2) return null
+val base = fileBase(title)
+return when (kind) {
+"xlsx" -> {
+val rows = parseCSV(text)
+if (rows.isEmpty()) null else (base + ".xlsx") to xlsx(rows)
+}
+"csv" -> (base + ".csv") to ("\uFEFF" + text).toByteArray(Charsets.UTF_8)
+"md" -> (base + ".md") to text.toByteArray(Charsets.UTF_8)
+"txt" -> (base + ".txt") to text.toByteArray(Charsets.UTF_8)
+else -> (base + ".docx") to docx(text)
+}
+}
+
+private fun fileBase(title: String): String {
+var t = title.trimmed()
+if (t.isEmpty() || t == "新对话" || t.contains("://")) t = "汇总文件"
+t = t.replace(Regex("[/\\\\:*?\"<>|]"), "")
+if (t.length > 24) t = t.take(24)
+return t.ifEmpty { "汇总文件"}
+}
+
+fun parseCSV(text: String): List<List<String>> {
+val rows = mutableListOf<List<String>>()
+var row = mutableListOf<String>()
+val field = StringBuilder()
+var inQuotes = false
+var i = 0
+while (i < text.length) {
+val c = text[i]
+if (inQuotes) {
+if (c == '"') {
+if (i + 1 < text.length && text[i + 1] == '"') { field.append('"'); i++}
+else inQuotes = false
+} else field.append(c)
+} else if (c == '"' && field.isEmpty()) {
+inQuotes = true
+} else if (c == ',' || c == '\t') {
+row.add(field.toString()); field.setLength(0)
+} else if (c == '\n' || c == '\r') {
+if (c == '\r' && i + 1 < text.length && text[i + 1] == '\n') i++
+row.add(field.toString()); field.setLength(0)
+if (!(row.size == 1 && row[0].isEmpty())) rows.add(row)
+row = mutableListOf()
+} else field.append(c)
+i++
+}
+if (field.isNotEmpty() || row.isNotEmpty()) { row.add(field.toString()); rows.add(row)}
+return rows
+}
+
+private fun esc(s: String): String = s.replace("&", "&amp;").replace("<", "&lt;")
+.replace(">", "&gt;").replace("\"", "&quot;")
+
+private fun colName(n0: Int): String {
+var n = n0
+var out = ""
+do {
+out = ('A' + (n % 26)).toString() + out
+n = n / 26 - 1
+} while (n >= 0)
+return out
+}
+
+private fun xlsx(rows: List<List<String>>): ByteArray {
+val sb = StringBuilder()
+sb.append("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>")
+sb.append("<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>")
+for ((r, row) in rows.withIndex()) {
+sb.append("<row r=\"${r + 1}\">")
+for ((c, v) in row.withIndex()) {
+val ref = colName(c) + (r + 1)
+if (v.matches(Regex("^-?\\d+(\\.\\d+)?$"))) {
+sb.append("<c r=\"$ref\"><v>$v</v></c>")
+} else {
+sb.append("<c r=\"$ref\" t=\"inlineStr\"><is><t xml:space=\"preserve\">${esc(v)}</t></is></c>")
+}
+}
+sb.append("</row>")
+}
+sb.append("</sheetData></worksheet>")
+return zipStore(listOf(
+"[Content_Types].xml" to "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/><Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/></Types>",
+"_rels/.rels" to "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>",
+"xl/workbook.xml" to "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"汇总\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>",
+"xl/_rels/workbook.xml.rels" to "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>",
+"xl/worksheets/sheet1.xml" to sb.toString()
+))
+}
+
+private fun docx(text: String): ByteArray {
+val sb = StringBuilder()
+sb.append("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>")
+sb.append("<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body>")
+for ((i, line) in text.split("\n").withIndex()) {
+val t = line.trim()
+if (t.isEmpty()) continue
+if (i == 0) {
+sb.append("<w:p><w:pPr><w:jc w:val=\"center\"/></w:pPr><w:r><w:rPr><w:b/><w:sz w:val=\"36\"/></w:rPr><w:t xml:space=\"preserve\">${esc(t)}</w:t></w:r></w:p>")
+} else {
+sb.append("<w:p><w:r><w:rPr><w:sz w:val=\"24\"/></w:rPr><w:t xml:space=\"preserve\">${esc(t)}</w:t></w:r></w:p>")
+}
+}
+sb.append("</w:body></w:document>")
+return zipStore(listOf(
+"[Content_Types].xml" to "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/></Types>",
+"_rels/.rels" to "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/></Relationships>",
+"word/document.xml" to sb.toString()
+))
+}
+
+private fun zipStore(parts: List<Pair<String, String>>): ByteArray {
+val bos = java.io.ByteArrayOutputStream()
+java.util.zip.ZipOutputStream(bos).use { zip ->
+for ((name, content) in parts) {
+zip.putNextEntry(java.util.zip.ZipEntry(name))
+zip.write(content.toByteArray(Charsets.UTF_8))
+zip.closeEntry()
+}
+}
+return bos.toByteArray()
+}
+}
+
 object LinkFetcher {
 fun urls(text: String): List<String> {
 val out = mutableListOf<String>()
@@ -1995,7 +2155,7 @@ val HELP_SECTIONS = listOf(
     "第一次使用" to "点右上角齿轮进设置 → 添加服务商，填名字、sk（API Key）、接口地址，保存。再选聊天模型：点「获取模型列表」从列表里选，或手填模型名。回到聊天页就能聊了。",
     "服务商" to "可以存多套 sk。设置里点一套就切换，聊天页右上角也能切。点铅笔编辑名字、sk 和接口地址，左滑可以删。接口地址填中转站域名就行，App 会自动补全。",
     "聊天" to "回复是流式的，思考过程可以点开看。长按文字可以选中复制，自己发的也能选。退出聊天页面不会中断回复，回来就能看到。键盘开着时点一下聊天背景，键盘自动收起。",
-    "发图片、视频、文件" to "点输入框左边的 + ：发照片让 AI 看图；发视频会截取画面给 AI 看，自己发的视频点开能播放；发文件可以读文本、PDF、Word、Excel、PPT 里的文字。",
+    "发图片、视频、文件" to "点输入框左边的 + ：发照片让 AI 看图；发视频会截取画面给 AI 看，自己发的视频点开能播放；发文件可以读文本、PDF、Word、Excel、PPT 里的文字。想要文件直接打字说「给我一个 Excel」「生成一个 Word 文档」，App 会把内容打包成真文件发给你，点文件卡片就能分享保存。",
     "打开链接" to "直接把链接发给 AI，App 会先打开网页把内容读给它，再回答你。需要提取码的下载页只能读到页面信息，下不了文件。",
     "生成图片" to "不用点按钮，直接打字说「生成一张图片：粉色的小猪」，App 自动在所有服务商里找能生图的模型。生成好的图片长按可以保存到相册和分享。sk 生不了图时 App 会自动换免费图源给你弄一张，不会让你空手。",
     "生成视频" to "直接打字说「生成一个视频：海边日落」，App 自动在所有服务商里找能生视频的模型。想指定规格写在话里，比如「横屏，15 秒」，不写默认竖屏 10 秒。附一张图再说生成视频，那张图会作首帧。生成好的视频点开播放，可以保存和分享。没有可用视频模型时，App 会直接回复「没有可用的视频模型」。",
@@ -2340,6 +2500,70 @@ return prompt
 return null
 }
 
+
+fun sendFile(kind: String, request: String) {
+if (streamJob!= null) return
+val conv = store.conversation(conversationID)?: return
+errorText = null
+attachError = null
+conv.messages.add(
+ChatMessage(
+role = "user", content = request,
+images = images.ifEmpty { null},
+attachments = pendingAttachments.ifEmpty { null}
+)
+)
+if (conv.title == "新对话") conv.title = request.take(20)
+input = ""
+images = emptyList()
+pendingAttachments = emptyList()
+val reply = ChatMessage(role = "assistant", content = "正在给你做文件…")
+val replyID = reply.id
+conv.messages.add(reply)
+store.touchConversations()
+
+val history = JSONArray()
+val sys = store.systemPrompt.trimmed()
+if (sys.isNotEmpty()) {
+history.put(JSONObject().put("role", "system").put("content", "\n$sys"))
+}
+for (m in conv.messages.dropLast(1)) {
+if (m.role == "assistant" && m.content.isEmpty()) continue
+if (m.videoFile!= null) continue
+history.put(m.apiPayload())
+}
+history.put(JSONObject().put("role", "user").put("content", FileGen.instruction(kind)))
+val title = conv.title
+val client = APIClient(store.active.baseURL, store.trimmedKey)
+val model = store.active.model.trimmed()
+
+streamJob = scope.launch {
+val out = StringBuilder()
+try {
+client.stream(model, history, "auto") { ev ->
+if (ev is StreamEvent.Content) out.append(ev.s)
+}
+val f = FileGen.build(kind, title, out.toString())
+if (f!= null) {
+updateMessage(replyID) { m ->
+m.attachments = listOf(Attachment(name = f.first, kind = "genfile",
+fileData = Base64.encodeToString(f.second, Base64.NO_WRAP)))
+m.content = "文件做好了，点下面的文件卡片就能分享或保存。"
+}
+} else {
+updateMessage(replyID) { it.content = "文件没做出来，模型返回的内容不对劲，再让我试一次。"}
+}
+} catch (e: CancellationException) {
+updateMessage(replyID) { it.content = "已停止。"}
+} catch (e: Exception) {
+errorText = friendlyError(e)
+updateMessage(replyID) { it.content = "文件没做出来，看上面的错误提示。"}
+}
+store.touchConversations()
+streamJob = null
+}
+}
+
 fun sendImage(prompt: String, size: String) {
 if (streamJob != null) return
 val conv = store.conversation(conversationID) ?: return
@@ -2497,6 +2721,15 @@ text.contains("竖屏") || text.contains("竖版") -> "1024x1536"
 else -> "1024x1024"
 }
 sendImage(imgPrompt, size)
+return
+}
+val fileKind = FileGen.kind(text)
+if (fileKind!= null) {
+if (!store.isReady) {
+onSettings()
+return
+}
+sendFile(fileKind, text)
 return
 }
 if (text.isEmpty() && images.isEmpty() && pendingAttachments.isEmpty()) return
@@ -3029,7 +3262,29 @@ fun AttachmentChip(attachment: Attachment, onRemove: (() -> Unit)?) {
         Modifier
             .widthIn(max = 260.dp)
             .glass(14)
-            .clickable(enabled = attachment.videoFile != null) { showPlayer = true }
+            .clickable(enabled = attachment.videoFile != null || attachment.kind == "genfile") {
+                if (attachment.kind == "genfile" && attachment.fileData != null) {
+                    try {
+                        val dir = File(ctx.cacheDir, "genfiles").apply { mkdirs() }
+                        val file = File(dir, attachment.name)
+                        file.writeBytes(Base64.decode(attachment.fileData, Base64.DEFAULT))
+                        val uri = FileProvider.getUriForFile(ctx, ctx.packageName + ".fileprovider", file)
+                        val mime = when {
+                            attachment.name.endsWith(".xlsx") -> "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                            attachment.name.endsWith(".docx") -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                            attachment.name.endsWith(".csv") -> "text/csv"
+                            else -> "text/plain"
+                        }
+                        val intent = Intent(Intent.ACTION_SEND).apply {
+                            type = mime
+                            putExtra(Intent.EXTRA_STREAM, uri)
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        ctx.startActivity(Intent.createChooser(intent, "分享文件"))
+                    } catch (e: Exception) {
+                    }
+                } else showPlayer = true
+            }
             .padding(6.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -3061,6 +3316,7 @@ fun AttachmentChip(attachment: Attachment, onRemove: (() -> Unit)?) {
             Text(attachment.name, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(
                 if (attachment.kind == "video") "视频 · ${attachment.frames?.size ?: 0} 张画面"
+                else if (attachment.kind == "genfile") "点卡片分享或保存"
                 else "${attachment.note ?: "文件"} · ${attachment.text?.length ?: 0} 字",
                 fontSize = 11.sp, color = Color.Gray,
                 maxLines = 1, overflow = TextOverflow.Ellipsis
@@ -3654,7 +3910,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 TextButton(onClick = { showHelp = true }) { Text("▤  说明", color = Color(0xFF007AFF)) }
                 Row(Modifier.fillMaxWidth()) {
                     Text("版本", modifier = Modifier.weight(1f))
-                    Text("1.6.49", color = Color.Gray)
+                    Text("1.6.50", color = Color.Gray)
                 }
             }
             Spacer(Modifier.height(24.dp))

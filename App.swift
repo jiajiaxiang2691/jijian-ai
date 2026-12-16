@@ -157,6 +157,7 @@ struct Attachment: Identifiable, Codable, Equatable {
     var frames: [Data]? = nil
     var note: String? = nil
     var videoFile: String? = nil   // 自己发的视频原文件，存在 App 里可点开播放
+    var fileData: Data? = nil      // App 生成的文件，点卡片分享保存
 }
 
 struct Conversation: Identifiable, Codable, Equatable {
@@ -1301,7 +1302,23 @@ struct AttachmentChip: View {
     var onRemove: (() -> Void)? = nil
     @State private var showPlayer = false
 
+    private var shareURL: URL? {
+        guard attachment.kind == "genfile", let d = attachment.fileData else { return nil }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(attachment.name)
+        try? d.write(to: url)
+        return url
+    }
+
     var body: some View {
+        if let url = shareURL {
+            ShareLink(item: url) { chipContent }
+                .buttonStyle(.plain)
+        } else {
+            chipContent
+        }
+    }
+
+    private var chipContent: some View {
         HStack(spacing: 6) {
             if attachment.kind == "video", let f = attachment.frames?.first, let ui = UIImage(data: f) {
                 Image(uiImage: ui)
@@ -1319,6 +1336,7 @@ struct AttachmentChip: View {
             VStack(alignment: .leading, spacing: 1) {
                 Text(attachment.name).font(.caption).lineLimit(1)
                 Text(attachment.kind == "video" ? "视频 · \(attachment.frames?.count ?? 0) 张画面"
+                     : attachment.kind == "genfile" ? "点卡片分享或保存 · \(max(1, (attachment.fileData?.count ?? 0) / 1024)) KB"
                                                  : "\(attachment.note ?? "文件") · \(attachment.text?.count ?? 0) 字")
                     .font(.caption2).foregroundColor(.secondary).lineLimit(1)
             }
@@ -1889,6 +1907,11 @@ struct ChatView: View {
             sendImage(prompt: prompt, size: size)
             return
         }
+        if let kind = FileGen.kind(from: text) {
+            guard settings.isReady else { showSettings = true; return }
+            sendFile(kind: kind, request: text)
+            return
+        }
         guard !text.isEmpty || !images.isEmpty || !pendingAttachments.isEmpty else { return }
         guard settings.isReady else { showSettings = true; return }
         guard let idx = store.index(of: conversationID) else { return }
@@ -1908,7 +1931,71 @@ struct ChatView: View {
         generate()
     }
 
-    private func sendImage(prompt: String, size: String) {
+   
+/// 打字说「给我一个 Excel / 生成 Word 文档」，App 让模型出内容、自己打包成真文件
+private func sendFile(kind: String, request: String) {
+guard streamTask == nil, let idx = store.index(of: conversationID) else { return}
+errorText = nil
+attachError = nil
+let userMsg = ChatMessage(role: "user", content: request,
+images: images.isEmpty? nil: images,
+attachments: pendingAttachments.isEmpty? nil: pendingAttachments)
+store.conversations[idx].messages.append(userMsg)
+if store.conversations[idx].title == "新对话" {
+store.conversations[idx].title = String(request.prefix(20))
+}
+input = ""
+images = []
+pendingAttachments = []
+let reply = ChatMessage(role: "assistant", content: "正在给你做文件…")
+let replyID = reply.id
+store.conversations[idx].messages.append(reply)
+store.save()
+
+var history: [[String: Any]] = []
+let sys = settings.systemPrompt.trimmed
+if!sys.isEmpty {
+history.append(["role": "system",
+"content": "\n\(sys)"])
+}
+for m in store.conversations[idx].messages.dropLast()
+where!(m.role == "assistant" && m.content.isEmpty) && m.videoFile == nil {
+history.append(m.apiPayload)
+}
+history.append(["role": "user", "content": FileGen.instruction(kind: kind)])
+let title = store.conversations[idx].title
+let client = APIClient(baseURL: settings.baseURL, apiKey: settings.trimmedKey)
+let model = settings.model.trimmed
+
+streamTask = Task {
+var out = ""
+do {
+for try await ev in client.stream(model: model, messages: history, temperature: nil,
+reasoningEffort: "auto") {
+if case.content(let t) = ev { out += t}
+}
+if let f = FileGen.build(kind: kind, title: title, modelText: out) {
+updateMessage(replyID) { m in
+m.attachments = [Attachment(name: f.name, kind: "genfile", fileData: f.data)]
+m.content = "文件做好了，点下面的文件卡片就能分享或存到「文件」里。"
+}
+} else {
+updateMessage(replyID) { $0.content = "文件没做出来，模型返回的内容不对劲，再让我试一次。"}
+}
+} catch is CancellationError {
+updateMessage(replyID) { $0.content = "已停止。"}
+} catch let e as URLError where e.code ==.cancelled {
+updateMessage(replyID) { $0.content = "已停止。"}
+} catch {
+errorText = friendlyError(error)
+updateMessage(replyID) { $0.content = "文件没做出来，看上面的错误提示。"}
+}
+store.save()
+streamTask = nil
+}
+}
+
+ private func sendImage(prompt: String, size: String) {
         guard streamTask == nil, let idx = store.index(of: conversationID) else { return }
         errorText = nil
         attachError = nil
@@ -2285,6 +2372,232 @@ struct ChatView: View {
     }
 }
 
+
+/// 生成文件：模型只负责出内容（CSV 或正文），App 在本地打包成 xlsx/docx/csv/txt 真文件
+enum FileGen {
+/// 识别「给我一个 Excel」这类话，返回文件类型；分析已有文件不触发
+static func kind(from text: String) -> String? {
+let t = text.trimmed
+guard!t.isEmpty else { return nil}
+let verb = "(给我|发给我|生成|导出|做成|整理成|转换成|转成|做一个|做个|要一个|来一个|给我一个|给我做)"
+let kinds: [(String, String)] = [
+("xlsx", "(?i)(excel|xlsx|表格文件)"),
+("docx", "(?i)(word|docx)"),
+("csv", "(?i)csv"),
+("md", "(?i)(markdown|md文件)"),
+("txt", "(txt|文本文件|记事本)"),
+]
+for (kind, pat) in kinds {
+if t.range(of: verb + "[^，。,.]{0,10}" + pat, options:.regularExpression)!= nil
+|| t.range(of: pat + "[^，。,.]{0,6}(给我|发给我|导出|生成)", options:.regularExpression)!= nil {
+return kind
+}
+}
+if t.range(of: "(给我|发给我)(一个|一份)?文件", options:.regularExpression)!= nil {
+return "docx"
+}
+return nil
+}
+
+static func instruction(kind: String) -> String {
+switch kind {
+case "xlsx", "csv":
+return "把上面对话里用户要的内容整理成一张表。只输出 CSV 内容本身，第一行是表头，不要任何解释、不要代码块标记、不要说你做不了文件。字段里有逗号或换行时用英文双引号把字段包起来。内容要完整，不要省略行。"
+case "md":
+return "把上面对话里用户要的内容写成 Markdown 文档。只输出文档本身，不要任何解释、不要代码块标记、不要说你做不了文件。第一行用 # 写标题。"
+case "txt":
+return "把上面对话里用户要的内容写成纯文本。只输出文本本身，不要任何解释、不要代码块标记、不要说你做不了文件。第一行是标题。"
+default:
+return "把上面对话里用户要的内容写成一篇文档。只输出文档正文本身，不要任何解释、不要代码块标记、不要说你做不了文件。第一行是标题，段落之间空一行；如果是表格内容，每行用制表符或空格分隔列。"
+}
+}
+
+static func build(kind: String, title: String, modelText: String) -> (name: String, data: Data)? {
+var text = modelText.trimmingCharacters(in:.whitespacesAndNewlines)
+if text.hasPrefix("```") {
+text = text.replacingOccurrences(of: #"^```[a-zA-Z]*\n?"#, with: "", options:.regularExpression)
+if text.hasSuffix("```") { text = String(text.dropLast(3))}
+text = text.trimmingCharacters(in:.whitespacesAndNewlines)
+}
+guard text.count >= 2 else { return nil}
+let base = fileBase(title: title, text: text)
+switch kind {
+case "xlsx":
+let rows = parseCSV(text)
+guard rows.count >= 1, rows[0].count >= 1 else { return nil}
+return (base + ".xlsx", xlsx(rows: rows))
+case "csv":
+return (base + ".csv", Data(("\u{FEFF}" + text).utf8))
+case "md":
+return (base + ".md", Data(text.utf8))
+case "txt":
+return (base + ".txt", Data(text.utf8))
+default:
+return (base + ".docx", docx(text: text))
+}
+}
+
+private static func fileBase(title: String, text: String) -> String {
+var t = title.trimmed
+if t.isEmpty || t == "新对话" || t.contains("://") { t = "汇总文件"}
+let bad = CharacterSet(charactersIn: "/\\:*?\"<>|")
+t = t.components(separatedBy: bad).joined()
+if t.count > 24 { t = String(t.prefix(24))}
+return t.isEmpty? "汇总文件": t
+}
+
+static func parseCSV(_ text: String) -> [[String]] {
+var rows: [[String]] = []
+var row: [String] = []
+var field = ""
+var inQuotes = false
+let chars = Array(text)
+var i = 0
+while i < chars.count {
+let c = chars[i]
+if inQuotes {
+if c == "\"" {
+if i + 1 < chars.count && chars[i + 1] == "\"" { field.append("\""); i += 1}
+else { inQuotes = false}
+} else { field.append(c)}
+} else if c == "\"" && field.isEmpty {
+inQuotes = true
+} else if c == "," || c == "\t" {
+row.append(field); field = ""
+} else if c == "\n" || c == "\r" {
+if c == "\r" && i + 1 < chars.count && chars[i + 1] == "\n" { i += 1}
+row.append(field); field = ""
+if!(row.count == 1 && row[0].isEmpty) { rows.append(row)}
+row = []
+} else { field.append(c)}
+i += 1
+}
+if!field.isEmpty ||!row.isEmpty { row.append(field); rows.append(row)}
+return rows
+}
+
+private static func esc(_ s: String) -> String {
+s.replacingOccurrences(of: "&", with: "&amp;")
+.replacingOccurrences(of: "<", with: "&lt;")
+.replacingOccurrences(of: ">", with: "&gt;")
+.replacingOccurrences(of: "\"", with: "&quot;")
+}
+
+private static func colName(_ n: Int) -> String {
+var n = n, out = ""
+repeat {
+out = String(UnicodeScalar(UInt8(65 + n % 26))) + out
+n = n / 26 - 1
+} while n >= 0
+return out
+}
+
+private static func xlsx(rows: [[String]]) -> Data {
+var sheet = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
++ "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>"
+for (r, row) in rows.enumerated() {
+sheet += "<row r=\"\(r + 1)\">"
+for (c, v) in row.enumerated() {
+let ref = colName(c) + "\(r + 1)"
+if let num = Double(v),!v.isEmpty, v.range(of: #"^-?\d+(\.\d+)?$"#, options:.regularExpression)!= nil {
+sheet += "<c r=\"\(ref)\"><v>\(num)</v></c>"
+} else {
+sheet += "<c r=\"\(ref)\" t=\"inlineStr\"><is><t xml:space=\"preserve\">\(esc(v))</t></is></c>"
+}
+}
+sheet += "</row>"
+}
+sheet += "</sheetData></worksheet>"
+let parts: [(String, String)] = [
+("[Content_Types].xml",
+"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/><Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/></Types>"),
+("_rels/.rels",
+"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>"),
+("xl/workbook.xml",
+"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"汇总\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"),
+("xl/_rels/workbook.xml.rels",
+"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>"),
+("xl/worksheets/sheet1.xml", sheet),
+]
+return zipStore(parts)
+}
+
+private static func docx(text: String) -> Data {
+let lines = text.components(separatedBy: "\n")
+var body = ""
+for (i, line) in lines.enumerated() {
+let t = line.trimmingCharacters(in:.whitespaces)
+if t.isEmpty { continue}
+if i == 0 {
+body += "<w:p><w:pPr><w:jc w:val=\"center\"/></w:pPr><w:r><w:rPr><w:b/><w:sz w:val=\"36\"/></w:rPr><w:t xml:space=\"preserve\">\(esc(t))</w:t></w:r></w:p>"
+} else {
+body += "<w:p><w:r><w:rPr><w:sz w:val=\"24\"/></w:rPr><w:t xml:space=\"preserve\">\(esc(t))</w:t></w:r></w:p>"
+}
+}
+let doc = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
++ "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body>"
++ body + "</w:body></w:document>"
+let parts: [(String, String)] = [
+("[Content_Types].xml",
+"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/></Types>"),
+("_rels/.rels",
+"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/></Relationships>"),
+("word/document.xml", doc),
+]
+return zipStore(parts)
+}
+
+/// 最小 ZIP 打包（不压缩，store 模式），xlsx/docx 本质就是 zip
+private static func zipStore(_ parts: [(String, String)]) -> Data {
+var out = Data()
+var central = Data()
+func u16(_ v: Int) -> Data { Data([UInt8(v & 0xFF), UInt8((v >> 8) & 0xFF)])}
+func u32(_ v: UInt32) -> Data {
+Data([UInt8(v & 0xFF), UInt8((v >> 8) & 0xFF), UInt8((v >> 16) & 0xFF), UInt8((v >> 24) & 0xFF)])
+}
+for (name, content) in parts {
+let nameData = Data(name.utf8)
+let data = Data(content.utf8)
+let crc = crc32(data)
+let offset = UInt32(out.count)
+var local = Data()
+local += u32(0x04034b50); local += u16(20); local += u16(0x0800)
+local += u16(0); local += u16(0); local += u16(0x21)
+local += u32(crc); local += u32(UInt32(data.count)); local += u32(UInt32(data.count))
+local += u16(nameData.count); local += u16(0)
+local += nameData; local += data
+out += local
+var cen = Data()
+cen += u32(0x02014b50); cen += u16(20); cen += u16(20); cen += u16(0x0800)
+cen += u16(0); cen += u16(0); cen += u16(0x21)
+cen += u32(crc); cen += u32(UInt32(data.count)); cen += u32(UInt32(data.count))
+cen += u16(nameData.count); cen += u16(0); cen += u16(0); cen += u16(0); cen += u16(0)
+cen += u32(0); cen += u32(offset)
+cen += nameData
+central += cen
+}
+let centralOffset = UInt32(out.count)
+out += central
+var end = Data()
+end += u32(0x06054b50); end += u16(0); end += u16(0)
+end += u16(parts.count); end += u16(parts.count)
+end += u32(UInt32(central.count)); end += u32(centralOffset); end += u16(0)
+out += end
+return out
+}
+
+private static func crc32(_ data: Data) -> UInt32 {
+var table: [UInt32] = []
+for i in 0..<256 {
+var c = UInt32(i)
+for _ in 0..<8 { c = (c & 1)!= 0? (0xEDB88320 ^ (c >> 1)): (c >> 1)}
+table.append(c)
+}
+var crc: UInt32 = 0xFFFFFFFF
+for b in data { crc = table[Int((crc ^ UInt32(b)) & 0xFF)] ^ (crc >> 8)}
+return crc ^ 0xFFFFFFFF
+}
+}
 
 /// 打开链接：抓网页正文塞给模型（模型本身没有浏览器）
 enum LinkFetcher {
@@ -2913,7 +3226,7 @@ struct HelpView: View {
                     Text("聊天")
                 }
                 Section {
-                    Text("点输入框左边的 + ：发照片让 AI 看图；发视频会截取画面给 AI 看，自己发的视频点开能播放；发文件可以读文本、PDF、Word、Excel、PPT 里的文字。")
+                    Text("点输入框左边的 + ：发照片让 AI 看图；发视频会截取画面给 AI 看，自己发的视频点开能播放；发文件可以读文本、PDF、Word、Excel、PPT 里的文字。想要文件直接打字说「给我一个 Excel」「生成一个 Word 文档」，App 会把内容打包成真文件发给你，点文件卡片就能分享保存。")
                 } header: {
                     Text("发图片、视频、文件")
                 }
