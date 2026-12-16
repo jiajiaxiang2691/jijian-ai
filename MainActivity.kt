@@ -2284,7 +2284,7 @@ val HELP_SECTIONS = listOf(
     "第一次使用" to "点右上角齿轮进设置 → 添加服务商，填名字、sk（API Key）、接口地址，保存。再选聊天模型：点「获取模型列表」从列表里选，或手填模型名。回到聊天页就能聊了。",
     "服务商" to "可以存多套 sk。设置里点一套就切换，聊天页右上角也能切。点铅笔编辑名字、sk 和接口地址，左滑可以删。接口地址填中转站域名就行，App 会自动补全。",
     "聊天" to "回复是流式的，思考过程可以点开看。长按文字可以选中复制，自己发的也能选。退出聊天页面不会中断回复，回来就能看到。键盘开着时点一下聊天背景，键盘自动收起。",
-    "发图片、视频、文件" to "点输入框左边的 + ：发照片让 AI 看图；发视频会截取画面给 AI 看，自己发的视频点开能播放；发文件可以读文本、PDF、Word、Excel、PPT 里的文字。想要文件直接打字说「给我一个 Excel」「生成一个 Word 文档」，App 会把内容打包成真文件发给你，点文件卡片就能分享保存。复杂任务它会自己一步步做：打开链接、下载文件、整理成 Excel 一气呵成，聊天里能看到它正在做哪一步（模型不支持工具时自动退回普通聊天）。",
+    "发图片、视频、文件" to "点输入框左边的 + ：发照片让 AI 看图；发视频会截取画面给 AI 看，自己发的视频点开能播放；发文件可以读文本、PDF、Word、Excel、PPT 里的文字。想要文件直接打字说「给我一个 Excel」「生成一个 Word 文档」，App 会把内容打包成真文件发给你，点文件卡片就能分享保存。复杂任务它会自己一步步做：打开链接、下载文件、整理成 Excel 一气呵成，步骤不在聊天里刷屏，只给你结果（模型不支持工具时自动退回普通聊天）。",
     "打开链接" to "直接把链接发给 AI，App 会先打开网页把内容读给它，再回答你。需要提取码的下载页只能读到页面信息，下不了文件。",
     "生成图片" to "不用点按钮，直接打字说「生成一张图片：粉色的小猪」，App 自动在所有服务商里找能生图的模型。生成好的图片长按可以保存到相册和分享。sk 生不了图时 App 会自动换免费图源给你弄一张，不会让你空手。",
     "生成视频" to "直接打字说「生成一个视频：海边日落」，App 自动在所有服务商里找能生视频的模型。想指定规格写在话里，比如「横屏，15 秒」，不写默认竖屏 10 秒。附一张图再说生成视频，那张图会作首帧。生成好的视频点开播放，可以保存和分享。没有可用视频模型时，App 会直接回复「没有可用的视频模型」。",
@@ -2561,10 +2561,15 @@ errorText = friendlyError(e)
 synchronized(lock) { streamDone = true }
 watchdog.cancel()
 drip.join()
+// 等待提示只是临时状态，结束/报错/停止后都不能留在对话里
+updateMessage(replyID) { m ->
+if (m.content.startsWith("正在等回复")) m.content = ""
+}
 val conv2 = store.conversation(conversationID)
 if (conv2!= null) {
 val m = conv2.messages.firstOrNull { it.id == replyID}
-if (m!= null && m.content.isEmpty() && (m.reasoning?: "").isEmpty()) {
+if (m!= null && m.content.isEmpty() && (m.reasoning?: "").isEmpty()
+&& (m.images?: emptyList()).isEmpty() && (m.attachments?: emptyList()).isEmpty()) {
 conv2.messages.remove(m)
 }
 conv2.updated = System.currentTimeMillis()
@@ -4116,7 +4121,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 TextButton(onClick = { showHelp = true }) { Text("▤  说明", color = Color(0xFF007AFF)) }
                 Row(Modifier.fillMaxWidth()) {
                     Text("版本", modifier = Modifier.weight(1f))
-                    Text("1.6.53", color = Color.Gray)
+                    Text("1.6.54", color = Color.Gray)
                 }
             }
             Spacer(Modifier.height(24.dp))

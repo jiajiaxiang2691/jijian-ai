@@ -2477,10 +2477,15 @@ streamTask = nil
             watchdog.cancel()
             box.done = true
             await drip.value
+            // 等待提示只是临时状态，结束/报错/停止后都不能留在对话里
+            updateMessage(replyID) { m in
+                if m.content.hasPrefix("正在等回复") { m.content = "" }
+            }
             if let i = store.index(of: conversationID),
                let j = store.conversations[i].messages.firstIndex(where: { $0.id == replyID }) {
                 let m = store.conversations[i].messages[j]
-                if m.content.isEmpty && (m.reasoning ?? "").isEmpty {
+                if m.content.isEmpty && (m.reasoning ?? "").isEmpty
+                    && (m.images ?? []).isEmpty && (m.attachments ?? []).isEmpty {
                     store.conversations[i].messages.remove(at: j)
                 }
                 store.conversations[i].updated = Date()
@@ -3445,7 +3450,7 @@ struct HelpView: View {
                     Text("聊天")
                 }
                 Section {
-                    Text("点输入框左边的 + ：发照片让 AI 看图；发视频会截取画面给 AI 看，自己发的视频点开能播放；发文件可以读文本、PDF、Word、Excel、PPT 里的文字。想要文件直接打字说「给我一个 Excel」「生成一个 Word 文档」，App 会把内容打包成真文件发给你，点文件卡片就能分享保存。复杂任务它会自己一步步做：打开链接、下载文件、整理成 Excel 一气呵成，聊天里能看到它正在做哪一步（模型不支持工具时自动退回普通聊天）。")
+                    Text("点输入框左边的 + ：发照片让 AI 看图；发视频会截取画面给 AI 看，自己发的视频点开能播放；发文件可以读文本、PDF、Word、Excel、PPT 里的文字。想要文件直接打字说「给我一个 Excel」「生成一个 Word 文档」，App 会把内容打包成真文件发给你，点文件卡片就能分享保存。复杂任务它会自己一步步做：打开链接、下载文件、整理成 Excel 一气呵成，步骤不在聊天里刷屏，只给你结果（模型不支持工具时自动退回普通聊天）。")
                 } header: {
                     Text("发图片、视频、文件")
                 }
