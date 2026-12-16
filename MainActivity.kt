@@ -2518,7 +2518,7 @@ continue
 throw e
 }
 if (calls.isEmpty()) break
-if (round >= 6 || totalCalls >= 10) {
+if (round >= 20 || totalCalls >= 40) {
 synchronized(lock) { pendingContent += "\n\n（已经做了很多步了，先停在这里。上面是目前的结果，你让我继续我再接着做。）" }
 break
 }
