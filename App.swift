@@ -1938,8 +1938,8 @@ guard streamTask == nil, let idx = store.index(of: conversationID) else { return
 errorText = nil
 attachError = nil
 let userMsg = ChatMessage(role: "user", content: request,
-images: images.isEmpty? nil: images,
-attachments: pendingAttachments.isEmpty? nil: pendingAttachments)
+images: images.isEmpty ? nil : images,
+attachments: pendingAttachments.isEmpty ? nil : pendingAttachments)
 store.conversations[idx].messages.append(userMsg)
 if store.conversations[idx].title == "新对话" {
 store.conversations[idx].title = String(request.prefix(20))
@@ -1954,12 +1954,12 @@ store.save()
 
 var history: [[String: Any]] = []
 let sys = settings.systemPrompt.trimmed
-if!sys.isEmpty {
+if !sys.isEmpty {
 history.append(["role": "system",
 "content": "\n\(sys)"])
 }
 for m in store.conversations[idx].messages.dropLast()
-where!(m.role == "assistant" && m.content.isEmpty) && m.videoFile == nil {
+where !(m.role == "assistant" && m.content.isEmpty) && m.videoFile == nil {
 history.append(m.apiPayload)
 }
 history.append(["role": "user", "content": FileGen.instruction(kind: kind)])
@@ -1972,7 +1972,7 @@ var out = ""
 do {
 for try await ev in client.stream(model: model, messages: history, temperature: nil,
 reasoningEffort: "auto") {
-if case.content(let t) = ev { out += t}
+if case .content(let t) = ev { out += t}
 }
 if let f = FileGen.build(kind: kind, title: title, modelText: out) {
 updateMessage(replyID) { m in
@@ -1984,7 +1984,7 @@ updateMessage(replyID) { $0.content = "文件没做出来，模型返回的内�
 }
 } catch is CancellationError {
 updateMessage(replyID) { $0.content = "已停止。"}
-} catch let e as URLError where e.code ==.cancelled {
+} catch let e as URLError where e.code == .cancelled {
 updateMessage(replyID) { $0.content = "已停止。"}
 } catch {
 errorText = friendlyError(error)
@@ -2378,7 +2378,7 @@ enum FileGen {
 /// 识别「给我一个 Excel」这类话，返回文件类型；分析已有文件不触发
 static func kind(from text: String) -> String? {
 let t = text.trimmed
-guard!t.isEmpty else { return nil}
+guard !t.isEmpty else { return nil}
 let verb = "(给我|发给我|生成|导出|做成|整理成|转换成|转成|做一个|做个|要一个|来一个|给我一个|给我做)"
 let kinds: [(String, String)] = [
 ("xlsx", "(?i)(excel|xlsx|表格文件)"),
@@ -2388,12 +2388,12 @@ let kinds: [(String, String)] = [
 ("txt", "(txt|文本文件|记事本)"),
 ]
 for (kind, pat) in kinds {
-if t.range(of: verb + "[^，。,.]{0,10}" + pat, options:.regularExpression)!= nil
-|| t.range(of: pat + "[^，。,.]{0,6}(给我|发给我|导出|生成)", options:.regularExpression)!= nil {
+if t.range(of: verb + "[^，。,.]{0,10}" + pat, options: .regularExpression) != nil
+|| t.range(of: pat + "[^，。,.]{0,6}(给我|发给我|导出|生成)", options: .regularExpression) != nil {
 return kind
 }
 }
-if t.range(of: "(给我|发给我)(一个|一份)?文件", options:.regularExpression)!= nil {
+if t.range(of: "(给我|发给我)(一个|一份)?文件", options: .regularExpression) != nil {
 return "docx"
 }
 return nil
@@ -2415,7 +2415,7 @@ return "把上面对话里用户要的内容写成一篇文档。只输出文档
 static func build(kind: String, title: String, modelText: String) -> (name: String, data: Data)? {
 var text = modelText.trimmingCharacters(in:.whitespacesAndNewlines)
 if text.hasPrefix("```") {
-text = text.replacingOccurrences(of: #"^```[a-zA-Z]*\n?"#, with: "", options:.regularExpression)
+text = text.replacingOccurrences(of: #"^```[a-zA-Z]*\n?"#, with: "", options: .regularExpression)
 if text.hasSuffix("```") { text = String(text.dropLast(3))}
 text = text.trimmingCharacters(in:.whitespacesAndNewlines)
 }
@@ -2443,7 +2443,7 @@ if t.isEmpty || t == "新对话" || t.contains("://") { t = "汇总文件"}
 let bad = CharacterSet(charactersIn: "/\\:*?\"<>|")
 t = t.components(separatedBy: bad).joined()
 if t.count > 24 { t = String(t.prefix(24))}
-return t.isEmpty? "汇总文件": t
+return t.isEmpty ? "汇总文件": t
 }
 
 static func parseCSV(_ text: String) -> [[String]] {
@@ -2467,12 +2467,12 @@ row.append(field); field = ""
 } else if c == "\n" || c == "\r" {
 if c == "\r" && i + 1 < chars.count && chars[i + 1] == "\n" { i += 1}
 row.append(field); field = ""
-if!(row.count == 1 && row[0].isEmpty) { rows.append(row)}
+if !(row.count == 1 && row[0].isEmpty) { rows.append(row)}
 row = []
 } else { field.append(c)}
 i += 1
 }
-if!field.isEmpty ||!row.isEmpty { row.append(field); rows.append(row)}
+if !field.isEmpty || !row.isEmpty { row.append(field); rows.append(row)}
 return rows
 }
 
@@ -2499,7 +2499,7 @@ for (r, row) in rows.enumerated() {
 sheet += "<row r=\"\(r + 1)\">"
 for (c, v) in row.enumerated() {
 let ref = colName(c) + "\(r + 1)"
-if let num = Double(v),!v.isEmpty, v.range(of: #"^-?\d+(\.\d+)?$"#, options:.regularExpression)!= nil {
+if let num = Double(v), !v.isEmpty, v.range(of: #"^-?\d+(\.\d+)?$"#, options: .regularExpression) != nil {
 sheet += "<c r=\"\(ref)\"><v>\(num)</v></c>"
 } else {
 sheet += "<c r=\"\(ref)\" t=\"inlineStr\"><is><t xml:space=\"preserve\">\(esc(v))</t></is></c>"
@@ -2590,7 +2590,7 @@ private static func crc32(_ data: Data) -> UInt32 {
 var table: [UInt32] = []
 for i in 0..<256 {
 var c = UInt32(i)
-for _ in 0..<8 { c = (c & 1)!= 0? (0xEDB88320 ^ (c >> 1)): (c >> 1)}
+for _ in 0..<8 { c = (c & 1) != 0 ? (0xEDB88320 ^ (c >> 1)) : (c >> 1)}
 table.append(c)
 }
 var crc: UInt32 = 0xFFFFFFFF
