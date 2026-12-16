@@ -28,6 +28,7 @@ struct AppBackdrop: View {
                 .frame(width: 300, height: 300).blur(radius: 100)
                 .offset(x: 140, y: -60)
         }
+        .drawingGroup()
         .ignoresSafeArea()
     }
 }
@@ -1647,11 +1648,7 @@ struct ChatView: View {
                 }
                 .onChange(of: inputFocused) { focused in
                     if !focused { focusLostAt = Date() }
-                    if focused {
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                            withAnimation { proxy.scrollTo("bottom", anchor: .bottom) }
-                        }
-                    }
+                    // 键盘弹起时不额外滚动，消息随键盘一起动，速度一致
                 }
             }
         }
