@@ -2535,7 +2535,7 @@ enum AppTools {
                 return "链接不对，打不开。"
             }
             if LinkFetcher.isLanzou(url) {
-                if let c = await LinkFetcher.downloadLanzou(url, code: args["code"] as? String) { return c }
+                if let c = await LinkFetcher.downloadLanzou(url, code: (args["code"] as? String) ?? "") { return c }
                 return "蓝奏云链接没下载下来，可能是要提取码或被拦了。"
             }
             if let page = await LinkFetcher.fetchText(url) { return page }
@@ -2544,7 +2544,7 @@ enum AppTools {
             guard let raw = args["url"] as? String, let url = URL(string: raw) else {
                 return "链接不对。"
             }
-            if let c = await LinkFetcher.downloadLanzou(url, code: args["code"] as? String) { return c }
+            if let c = await LinkFetcher.downloadLanzou(url, code: (args["code"] as? String) ?? "") { return c }
             return "没下载下来，可能是提取码不对或被拦了。不要编造内容。"
         case "generate_file":
             let kind = (args["kind"] as? String) ?? "docx"
