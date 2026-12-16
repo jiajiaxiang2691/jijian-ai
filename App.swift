@@ -1611,7 +1611,6 @@ struct ChatView: View {
                         if inputFocused { inputFocused = false }
                     }
                 )
-                .bottomAnchored()
                 .onChange(of: conversation?.messages.last?.content) { _ in
                     proxy.scrollTo("bottom", anchor: .bottom)
                 }
@@ -3132,7 +3131,7 @@ struct MarkdownText: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            ForEach(blocks) { block in
+            ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
                 switch block {
                 case .heading(let level, let t):
                     Text(Self.inline(t))
