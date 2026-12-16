@@ -626,7 +626,7 @@ class APIClient(val baseURL: String, val apiKey: String) {
         conn.setRequestProperty("Authorization", "Bearer ${apiKey.trimmed()}")
         conn.setRequestProperty("Content-Type", "application/json")
         conn.connectTimeout = 30_000
-        conn.readTimeout = 180_000
+        conn.readTimeout = 120_000
         if (method == "POST") conn.doOutput = true
         return conn
     }
@@ -2448,11 +2448,27 @@ finished = streamDone && pendingContent.isEmpty() && pendingReasoning.isEmpty()
 }
 if (c.isNotEmpty() || r.isNotEmpty()) {
 updateMessage(replyID) { m ->
+if (m.content.startsWith("正在等回复")) m.content = ""
 if (c.isNotEmpty()) m.content += c
 if (r.isNotEmpty()) m.reasoning = (m.reasoning?: "") + r
 }
 }
 if (finished) break
+}
+}
+val watchdog = scope.launch {
+var waited = 0
+while (true) {
+delay(5000)
+waited += 5
+val doneFlag = synchronized(lock) { streamDone }
+if (doneFlag) break
+updateMessage(replyID) { m ->
+if (m.content.isEmpty() || m.content.startsWith("正在等回复")) {
+m.content = if (waited >= 60) "正在等回复…已等 ${waited} 秒，这家接口有点慢，可以点停止换个服务商再试。"
+else "正在等回复…已等 ${waited} 秒"
+}
+}
 }
 }
 try {
@@ -2526,15 +2542,6 @@ tcArr.put(JSONObject()
 }
 history.put(JSONObject().put("role", "assistant").put("content", roundText.toString()).put("tool_calls", tcArr))
 for ((i, c) in calls.withIndex()) {
-statusLines.add("🔧 " + AppTools.label(c.name, c.arguments))
-val status = statusLines.joinToString("\n") + "\n\n"
-updateMessage(replyID) { m ->
-if (!m.content.startsWith("🔧")) m.content = status + m.content
-else {
-val cut = m.content.indexOf("\n\n")
-if (cut >= 0) m.content = status + m.content.substring(cut + 2)
-}
-}
 val result = AppTools.execute(c.name, c.arguments, store) { att, img ->
 updateMessage(replyID) { m ->
 if (att != null) m.attachments = (m.attachments ?: emptyList()) + att
@@ -2552,6 +2559,7 @@ history.put(JSONObject().put("role", "tool")
 errorText = friendlyError(e)
 }
 synchronized(lock) { streamDone = true }
+watchdog.cancel()
 drip.join()
 val conv2 = store.conversation(conversationID)
 if (conv2!= null) {
@@ -4108,7 +4116,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 TextButton(onClick = { showHelp = true }) { Text("▤  说明", color = Color(0xFF007AFF)) }
                 Row(Modifier.fillMaxWidth()) {
                     Text("版本", modifier = Modifier.weight(1f))
-                    Text("1.6.52", color = Color.Gray)
+                    Text("1.6.53", color = Color.Gray)
                 }
             }
             Spacer(Modifier.height(24.dp))

@@ -426,7 +426,7 @@ struct APIClient {
         r.httpMethod = method
         r.setValue("Bearer \(apiKey.trimmingCharacters(in: .whitespacesAndNewlines))", forHTTPHeaderField: "Authorization")
         r.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        r.timeoutInterval = 180
+        r.timeoutInterval = 120
         return r
     }
 
@@ -2328,6 +2328,7 @@ streamTask = nil
                         box.content = ""; box.reasoning = ""
                         if !c.isEmpty || !r.isEmpty {
                             updateMessage(replyID) { m in
+                                if m.content.hasPrefix("正在等回复") { m.content = "" }
                                 if !c.isEmpty { m.content += c }
                                 if !r.isEmpty { m.reasoning = (m.reasoning ?? "") + r }
                             }
@@ -2348,9 +2349,25 @@ streamTask = nil
                     if !c.isEmpty || !r.isEmpty {
                         withAnimation(.easeOut(duration: 0.25)) {
                             updateMessage(replyID) { m in
+                                if m.content.hasPrefix("正在等回复") { m.content = "" }
                                 if !c.isEmpty { m.content += c }
                                 if !r.isEmpty { m.reasoning = (m.reasoning ?? "") + r }
                             }
+                        }
+                    }
+                }
+            }
+            let watchdog = Task { @MainActor in
+                var waited = 0
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 5_000_000_000)
+                    waited += 5
+                    if box.done { break }
+                    updateMessage(replyID) { m in
+                        if m.content.isEmpty || m.content.hasPrefix("正在等回复") {
+                            m.content = waited >= 60
+                                ? "正在等回复…已等 \(waited) 秒，这家接口有点慢，可以点停止换个服务商再试。"
+                                : "正在等回复…已等 \(waited) 秒"
                         }
                     }
                 }
@@ -2440,15 +2457,6 @@ streamTask = nil
                                          "function": ["name": c.name, "arguments": c.arguments]] as [String: Any]
                                     }])
                     for (i, c) in calls.enumerated() {
-                        let label = AppTools.label(name: c.name, arguments: c.arguments)
-                        statusLines.append("🔧 " + label)
-                        let status = statusLines.joined(separator: "\n") + "\n\n"
-                        updateMessage(replyID) { m in
-                            if !m.content.hasPrefix("🔧") { m.content = status + m.content }
-                            else if let r = m.content.range(of: "\n\n") {
-                                m.content = status + String(m.content[r.upperBound...])
-                            }
-                        }
                         let result = await AppTools.execute(name: c.name, arguments: c.arguments,
                                                             settings: settings) { att, img in
                             updateMessage(replyID) { m in
@@ -2466,6 +2474,7 @@ streamTask = nil
             } catch {
                 errorText = friendlyError(error)
             }
+            watchdog.cancel()
             box.done = true
             await drip.value
             if let i = store.index(of: conversationID),
