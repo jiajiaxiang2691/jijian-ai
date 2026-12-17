@@ -2281,7 +2281,14 @@ struct ChatView: View {
                 }
                 .onChange(of: inputFocused) { focused in
                     if !focused { focusLostAt = Date() }
-                    // 键盘弹起时不额外滚动，消息随键盘一起动，速度一致
+                    if focused {
+                        // 键盘弹起后把最后一条消息滚到输入框上方，不被键盘挡住
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                            withAnimation(.easeOut(duration: 0.25)) {
+                                proxy.scrollTo("bottom", anchor: .bottom)
+                            }
+                        }
+                    }
                 }
             }
         }
