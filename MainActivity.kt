@@ -1851,18 +1851,18 @@ object LocalLinux {
         for ((index, url) in ROOTFS_URLS.withIndex()) {
             val sourceName = listOf("清华镜像", "华为镜像", "官方源")[index]
             try {
-                onProgress("正在从$sourceName下载 Linux 系统（约 4MB）…")
+                onProgress("正在从${sourceName}下载 Linux 系统（约 4MB）…")
                 downloadFile(url, dest) { done, total ->
                     if (total > 0) {
-                        onProgress("正在从$sourceName下载 Linux 系统… ${done * 100 / total}%")
+                        onProgress("正在从${sourceName}下载 Linux 系统… ${done * 100 / total}%")
                     }
                 }
                 onProgress("正在校验下载文件…")
                 if (sha256(dest) == ROOTFS_SHA256) return
-                lastError = "$sourceName下载的文件校验不对"
+                lastError = "${sourceName}下载的文件校验不对"
                 dest.delete()
             } catch (e: Exception) {
-                lastError = "$sourceName下载失败：" + (e.message ?: "网络不通")
+                lastError = "${sourceName}下载失败：" + (e.message ?: "网络不通")
                 dest.delete()
             }
         }
