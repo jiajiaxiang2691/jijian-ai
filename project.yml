@@ -10,6 +10,9 @@ packages:
   Citadel:
     url: https://github.com/orlandos-nl/Citadel
     exactVersion: 0.11.1
+  ZIPFoundation:
+    url: https://github.com/weichsel/ZIPFoundation
+    from: 0.9.0
 targets:
   SKChat:
     type: application
@@ -20,12 +23,15 @@ targets:
     dependencies:
       - package: Citadel
         product: Citadel
+      - package: ZIPFoundation
+        product: ZIPFoundation
+      - sdk: libsqlite3.tbd
     info:
       path: Sources/Info.plist
       properties:
         CFBundleDisplayName: 极简AI
-        CFBundleShortVersionString: "1.7.1"
-        CFBundleVersion: "83"
+        CFBundleShortVersionString: "1.8.0"
+        CFBundleVersion: "84"
         UILaunchScreen: {}
         UIApplicationSupportsIndirectInputEvents: true
         UISupportedInterfaceOrientations:
@@ -54,3 +60,19 @@ targets:
         CODE_SIGNING_REQUIRED: "NO"
         CODE_SIGN_IDENTITY: ""
         ENABLE_BITCODE: "NO"
+        SWIFT_OBJC_BRIDGING_HEADER: Sources/SKChat-Bridging-Header.h
+        HEADER_SEARCH_PATHS:
+          - "$(PROJECT_DIR)/deps/include"
+          - "$(PROJECT_DIR)/deps/include/ish"
+        LIBRARY_SEARCH_PATHS:
+          - "$(PROJECT_DIR)/deps/libs"
+        OTHER_LDFLAGS:
+          - "-lish_emu"
+          - "-lish"
+          - "-lfakefs"
+          - "-Wl,-stack_size,0x1000000"
+        GCC_PREPROCESSOR_DEFINITIONS:
+          - "ISH_INTERNAL=1"
+          - "GUEST_ARM64=1"
+          - "ENGINE_ASBESTOS=1"
+          - "KERNEL_ISH=1"

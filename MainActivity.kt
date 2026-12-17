@@ -13,9 +13,12 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
+import android.net.ConnectivityManager
 import android.net.Uri
 import android.os.Bundle
 import android.provider.OpenableColumns
+import android.system.Os
+import android.system.OsConstants
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -157,12 +160,19 @@ import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.InputStream
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.SocketTimeoutException
 import java.net.URL
 import java.net.URLEncoder
 import java.net.UnknownHostException
+import java.nio.file.Files
+import java.security.MessageDigest
+import java.util.concurrent.TimeUnit
+import java.util.zip.GZIPInputStream
 import java.util.Locale
 import java.util.UUID
 import javax.net.ssl.SSLException
@@ -304,6 +314,10 @@ var memoryEnabled by mutableStateOf(false)
 var sshServers by mutableStateOf<List<SSHServer>>(emptyList())
 var activeSSHID by mutableStateOf<String?>(null)
 var sshAIEnabled by mutableStateOf(false)
+var linuxAIEnabled by mutableStateOf(false)
+var linuxInstalledVersion by mutableStateOf<String?>(null)
+var linuxInstalling by mutableStateOf(false)
+var linuxInstallStatus by mutableStateOf("")
 
 init {
 systemPrompt = prefs.getString("systemPrompt", "")?: ""
@@ -323,6 +337,12 @@ else AssistantPreset(o.optString("id", UUID.randomUUID().toString()), n, pr, fal
 }
 } catch (e: Exception) { emptyList()}
 sshAIEnabled = prefs.getBoolean("sshAIEnabled", false)
+linuxAIEnabled = prefs.getBoolean("linuxAIEnabled", false)
+linuxInstalledVersion = prefs.getString("linuxVersion", null)
+if (linuxInstalledVersion != null && !LocalLinux.isInstalled(ctx)) {
+linuxInstalledVersion = null
+prefs.edit().remove("linuxVersion").apply()
+}
 activeSSHID = prefs.getString("sshActive", null)
 sshServers = try {
 val arr = JSONArray(prefs.getString("sshServers", "[]")?: "[]")
@@ -473,6 +493,26 @@ prefs.edit().remove("sshpass-${server.id}").apply()
 persistSSHServers()
 if (activeSSHID == server.id) updateActiveSSH(sshServers.firstOrNull()?.id)
 }
+
+// 本地 Linux（PRoot + Alpine，不进导出配置）
+fun updateLinuxAIEnabled(v: Boolean) {
+linuxAIEnabled = v
+prefs.edit().putBoolean("linuxAIEnabled", v).apply()
+}
+
+fun updateLinuxInstalledVersion(v: String?) {
+linuxInstalledVersion = v
+if (v == null) prefs.edit().remove("linuxVersion").apply()
+else prefs.edit().putString("linuxVersion", v).apply()
+}
+
+fun linuxIsInstalled(): Boolean = LocalLinux.isInstalled(ctx)
+fun linuxSupported(): Boolean = LocalLinux.isSupported(ctx)
+fun linuxSize(): Long = LocalLinux.installedSize(ctx)
+fun linuxInstall(onProgress: (String) -> Unit) = LocalLinux.install(ctx, onProgress)
+fun linuxDelete() = LocalLinux.deleteEnvironment(ctx)
+fun linuxExec(command: String, cwd: String = "/workspace", terminal: Boolean = false):
+LocalLinux.Result = LocalLinux.exec(ctx, command, cwd, 60, terminal)
 
 // 全局系统提示词最高优先级，助手预设和长期记忆叠加在下面
 fun combinedSystemPrompt(conv: Conversation?): String {
@@ -1705,6 +1745,643 @@ else -> e.message ?: "SSH 连不上，检查地址、端口、用户名和密码
 }
 }
 
+
+// 本地 Linux：PRoot + Alpine，逐行 exec（和 SSH 终端一致，不做 PTY）
+// proot 是独立进程执行（GPL-2.0-or-later，Termux 打包版），不链接进 App
+object LocalLinux {
+    const val ALPINE_VERSION = "3.25.1"
+    private const val ROOTFS_FILE = "alpine-minirootfs-3.25.1-aarch64.tar.gz"
+    private const val ROOTFS_SHA256 =
+        "ec3045bc27d4fdb0a6f4405f7f8a71058477832225c03f853f062e949d442964"
+    private val ROOTFS_URLS = listOf(
+        "https://mirrors.tuna.tsinghua.edu.cn/alpine/v3.25/releases/aarch64/$ROOTFS_FILE",
+        "https://repo.huaweicloud.com/alpine/v3.25/releases/aarch64/$ROOTFS_FILE",
+        "https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/aarch64/$ROOTFS_FILE"
+    )
+    private const val MAX_OUTPUT_BYTES = 1024 * 1024
+
+    data class Result(val output: String, val exitCode: Int, val cwd: String, val timedOut: Boolean)
+
+    private fun baseDir(ctx: Context) = File(ctx.filesDir, "linux")
+    private fun rootfsDir(ctx: Context) = File(baseDir(ctx), "rootfs")
+    private fun tmpDir(ctx: Context) = File(baseDir(ctx), "tmp")
+    private fun workspaceDir(ctx: Context) = File(baseDir(ctx), "workspace")
+    private fun nativeLibDir(ctx: Context) = File(ctx.applicationInfo.nativeLibraryDir)
+
+    fun isInstalled(ctx: Context): Boolean =
+        File(rootfsDir(ctx), "bin/busybox").exists() && File(rootfsDir(ctx), "sbin/apk").exists()
+
+    fun isSupported(ctx: Context): Boolean =
+        File(nativeLibDir(ctx), "libproot_exec.so").exists() &&
+            File(nativeLibDir(ctx), "libproot_loader.so").exists()
+
+    fun installedSize(ctx: Context): Long {
+        val root = rootfsDir(ctx)
+        if (!root.exists()) return 0
+        var total = 0L
+        root.walkTopDown().forEach { f ->
+            if (f.isFile && !Files.isSymbolicLink(f.toPath())) total += f.length()
+        }
+        return total
+    }
+
+    fun formatSize(bytes: Long): String = when {
+        bytes >= 1024L * 1024 * 1024 ->
+            String.format(Locale.US, "%.1f GB", bytes / 1024.0 / 1024.0 / 1024.0)
+        bytes >= 1024L * 1024 ->
+            String.format(Locale.US, "%.1f MB", bytes / 1024.0 / 1024.0)
+        bytes >= 1024L -> String.format(Locale.US, "%.0f KB", bytes / 1024.0)
+        else -> "$bytes B"
+    }
+
+    // 安装：下载（清华→华为→官方，校验 sha256）→ 解压到临时目录 → 成功再改名
+    // workspace 目录不动，重装/删除都保留
+    fun install(ctx: Context, onProgress: (String) -> Unit) {
+        if (!isSupported(ctx)) {
+            throw RuntimeException("这台手机不支持本地 Linux（只支持 arm64 架构的手机）。")
+        }
+        val base = baseDir(ctx)
+        base.mkdirs()
+        tmpDir(ctx).mkdirs()
+        workspaceDir(ctx).mkdirs()
+        val tarFile = File(base, ROOTFS_FILE)
+        downloadRootfs(tarFile, onProgress)
+        val tmpRoot = File(base, "rootfs.tmp")
+        deleteTree(tmpRoot)
+        tmpRoot.mkdirs()
+        try {
+            onProgress("正在解压 Linux 系统…")
+            extractTarGz(tarFile, tmpRoot) { count ->
+                onProgress("正在解压 Linux 系统…（已处理 $count 个文件）")
+            }
+            patchRootfs(ctx, tmpRoot)
+        } catch (e: Exception) {
+            deleteTree(tmpRoot)
+            throw RuntimeException("解压 Linux 系统失败：" + (e.message ?: "文件可能损坏，重新安装试试。"))
+        }
+        val rootfs = rootfsDir(ctx)
+        deleteTree(rootfs)
+        if (!tmpRoot.renameTo(rootfs)) {
+            deleteTree(tmpRoot)
+            throw RuntimeException("安装失败：系统目录改名没成功，重新安装试试。")
+        }
+        tarFile.delete()
+        onProgress("安装完成")
+    }
+
+    // 删除环境：只删 rootfs 和下载缓存，workspace 保留
+    fun deleteEnvironment(ctx: Context) {
+        deleteTree(rootfsDir(ctx))
+        deleteTree(File(baseDir(ctx), "rootfs.tmp"))
+        File(baseDir(ctx), ROOTFS_FILE).delete()
+    }
+
+    private fun deleteTree(f: File) {
+        if (!f.exists() && !Files.isSymbolicLink(f.toPath())) return
+        if (Files.isSymbolicLink(f.toPath()) || !f.isDirectory) {
+            f.delete()
+            return
+        }
+        f.listFiles()?.forEach { deleteTree(it) }
+        f.delete()
+    }
+
+    private fun downloadRootfs(dest: File, onProgress: (String) -> Unit) {
+        var lastError = ""
+        for ((index, url) in ROOTFS_URLS.withIndex()) {
+            val sourceName = listOf("清华镜像", "华为镜像", "官方源")[index]
+            try {
+                onProgress("正在从$sourceName下载 Linux 系统（约 4MB）…")
+                downloadFile(url, dest) { done, total ->
+                    if (total > 0) {
+                        onProgress("正在从$sourceName下载 Linux 系统… ${done * 100 / total}%")
+                    }
+                }
+                onProgress("正在校验下载文件…")
+                if (sha256(dest) == ROOTFS_SHA256) return
+                lastError = "$sourceName下载的文件校验不对"
+                dest.delete()
+            } catch (e: Exception) {
+                lastError = "$sourceName下载失败：" + (e.message ?: "网络不通")
+                dest.delete()
+            }
+        }
+        throw RuntimeException("Linux 系统下载失败（$lastError）。检查网络后再试。")
+    }
+
+    private fun downloadFile(url: String, dest: File, onProgress: (Long, Long) -> Unit) {
+        val conn = URL(url).openConnection() as HttpURLConnection
+        conn.connectTimeout = 15000
+        conn.readTimeout = 30000
+        conn.setRequestProperty("User-Agent", "JiJianAI")
+        try {
+            if (conn.responseCode != 200) {
+                throw RuntimeException("服务器返回 ${conn.responseCode}")
+            }
+            val total = conn.contentLengthLong
+            var done = 0L
+            var lastReport = 0L
+            conn.inputStream.use { input ->
+                FileOutputStream(dest).use { out ->
+                    val buf = ByteArray(65536)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        out.write(buf, 0, n)
+                        done += n
+                        val now = System.currentTimeMillis()
+                        if (now - lastReport > 200) {
+                            lastReport = now
+                            onProgress(done, total)
+                        }
+                    }
+                }
+            }
+            onProgress(done, total)
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun sha256(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        FileInputStream(file).use { input ->
+            val buf = ByteArray(65536)
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                digest.update(buf, 0, n)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) }
+    }
+
+    // 自己写的 tar.gz 解析：ustar + GNU 长名(L/K) + pax(x/g)
+    private fun extractTarGz(tarFile: File, destDir: File, onProgress: (Int) -> Unit) {
+        val destCanon = destDir.canonicalPath
+        val dirModes = mutableListOf<Pair<File, Int>>()
+        var longName: String? = null
+        var longLink: String? = null
+        var paxPath: String? = null
+        var paxLink: String? = null
+        var count = 0
+        GZIPInputStream(FileInputStream(tarFile)).use { input ->
+            val header = ByteArray(512)
+            while (true) {
+                if (!readFully(input, header)) break
+                if (header.all { it == 0.toByte() }) break
+                var name = tarString(header, 0, 100)
+                val prefix = tarString(header, 345, 155)
+                if (prefix.isNotEmpty()) name = "$prefix/$name"
+                val mode = tarOctal(header, 100, 8)
+                val size = tarSize(header, 124, 12)
+                val type = header[156].toInt().toChar()
+                var linkName = tarString(header, 157, 100)
+                val dataBlocks = ((size + 511) / 512) * 512
+                when (type) {
+                    'L' -> {
+                        longName = String(readEntryData(input, size, dataBlocks), Charsets.UTF_8)
+                            .trimEnd('\u0000')
+                        continue
+                    }
+                    'K' -> {
+                        longLink = String(readEntryData(input, size, dataBlocks), Charsets.UTF_8)
+                            .trimEnd('\u0000')
+                        continue
+                    }
+                    'x', 'g' -> {
+                        val data = readEntryData(input, size, dataBlocks)
+                        if (type == 'x') {
+                            val parsed = parsePax(data)
+                            paxPath = parsed["path"] ?: paxPath
+                            paxLink = parsed["linkpath"] ?: paxLink
+                        }
+                        continue
+                    }
+                }
+                if (longName != null) { name = longName!!; longName = null }
+                if (longLink != null) { linkName = longLink!!; longLink = null }
+                if (paxPath != null) { name = paxPath!!; paxPath = null }
+                if (paxLink != null) { linkName = paxLink!!; paxLink = null }
+
+                val rel = sanitizePath(name)
+                if (rel == null) {
+                    skipFully(input, dataBlocks)
+                    continue
+                }
+                val target = File(destDir, rel)
+                // 防逃逸：已有符号链接父目录指向外面时 canonical 会露馅
+                val parentCanon = target.parentFile?.canonicalPath ?: destCanon
+                if (parentCanon != destCanon && !parentCanon.startsWith(destCanon + File.separator)) {
+                    skipFully(input, dataBlocks)
+                    continue
+                }
+                count++
+                if (count % 100 == 0) onProgress(count)
+                when (type) {
+                    '5' -> { // 目录
+                        skipFully(input, dataBlocks)
+                        if (Files.isSymbolicLink(target.toPath())) target.delete()
+                        target.mkdirs()
+                        dirModes.add(target to mode)
+                    }
+                    '2' -> { // 符号链接：原样建，guest 绝对路径链接靠 proot 解析
+                        skipFully(input, dataBlocks)
+                        if (!linkName.startsWith("/") && escapesRoot(rel, linkName)) continue
+                        target.parentFile?.mkdirs()
+                        deleteTree(target)
+                        Files.createSymbolicLink(target.toPath(), File(linkName).toPath())
+                    }
+                    '1' -> { // 硬链接：转拷贝
+                        skipFully(input, dataBlocks)
+                        val srcRel = sanitizePath(linkName) ?: continue
+                        val src = File(destDir, srcRel)
+                        if (!src.isFile) continue
+                        target.parentFile?.mkdirs()
+                        deleteTree(target)
+                        src.inputStream().use { ins ->
+                            FileOutputStream(target).use { outs -> ins.copyTo(outs) }
+                        }
+                        chmodQuiet(target, mode)
+                    }
+                    '0', '\u0000', '7' -> { // 普通文件
+                        target.parentFile?.mkdirs()
+                        deleteTree(target)
+                        FileOutputStream(target).use { out ->
+                            copyEntryData(input, out, size, dataBlocks)
+                        }
+                        chmodQuiet(target, mode)
+                    }
+                    else -> skipFully(input, dataBlocks) // 设备/FIFO 等跳过，/dev 靠 bind
+                }
+            }
+        }
+        // 目录权限最后统一上（先上只读目录会挡住后面的写入）
+        for ((dir, mode) in dirModes.asReversed()) chmodQuiet(dir, mode)
+        onProgress(count)
+    }
+
+    private fun sanitizePath(name: String): String? {
+        var n = name.trim()
+        while (n.startsWith("./")) n = n.substring(2)
+        if (n.isEmpty() || n == "." || n.startsWith("/")) return null
+        val parts = n.split('/').filter { it.isNotEmpty() && it != "." }
+        if (parts.isEmpty() || parts.any { it == ".." }) return null
+        return parts.joinToString("/")
+    }
+
+    // 相对符号链接是否逃出 rootfs
+    private fun escapesRoot(relPath: String, linkName: String): Boolean {
+        val stack = relPath.split('/').dropLast(1).toMutableList()
+        for (part in linkName.split('/')) {
+            when (part) {
+                "", "." -> {}
+                ".." -> {
+                    if (stack.isEmpty()) return true
+                    stack.removeAt(stack.size - 1)
+                }
+                else -> stack.add(part)
+            }
+        }
+        return false
+    }
+
+    private fun chmodQuiet(file: File, mode: Int) {
+        if (mode <= 0) return
+        try {
+            Os.chmod(file.absolutePath, mode and 4095)
+        } catch (e: Exception) {
+        }
+    }
+
+    private fun tarString(header: ByteArray, offset: Int, length: Int): String {
+        var end = offset
+        while (end < offset + length && header[end] != 0.toByte()) end++
+        return String(header, offset, end - offset, Charsets.UTF_8)
+    }
+
+    private fun tarOctal(header: ByteArray, offset: Int, length: Int): Int {
+        val s = tarString(header, offset, length).trim().trim('\u0000').trim()
+        if (s.isEmpty()) return 0
+        return s.toIntOrNull(8) ?: 0
+    }
+
+    private fun tarSize(header: ByteArray, offset: Int, length: Int): Long {
+        // GNU base-256 编码：首字节最高位为 1
+        if (header[offset].toInt() and 0x80 != 0) {
+            var value = (header[offset].toInt() and 0x7f).toLong()
+            for (i in offset + 1 until offset + length) {
+                value = (value shl 8) or (header[i].toInt() and 0xff).toLong()
+            }
+            return value
+        }
+        val s = tarString(header, offset, length).trim().trim('\u0000').trim()
+        if (s.isEmpty()) return 0
+        return s.toLongOrNull(8) ?: 0
+    }
+
+    private fun parsePax(data: ByteArray): Map<String, String> {
+        val result = mutableMapOf<String, String>()
+        var pos = 0
+        while (pos < data.size) {
+            var space = pos
+            while (space < data.size && data[space] != ' '.code.toByte()) space++
+            if (space >= data.size) break
+            val len = String(data, pos, space - pos, Charsets.UTF_8).toIntOrNull() ?: break
+            if (len <= 0 || pos + len > data.size) break
+            val record = String(data, space + 1, pos + len - space - 1, Charsets.UTF_8)
+                .trimEnd('\n')
+            val eq = record.indexOf('=')
+            if (eq > 0) result[record.substring(0, eq)] = record.substring(eq + 1)
+            pos += len
+        }
+        return result
+    }
+
+    private fun readFully(input: InputStream, buf: ByteArray): Boolean {
+        var done = 0
+        while (done < buf.size) {
+            val n = input.read(buf, done, buf.size - done)
+            if (n < 0) return done > 0
+            done += n
+        }
+        return true
+    }
+
+    private fun readEntryData(input: InputStream, size: Long, dataBlocks: Long): ByteArray {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var remaining = size
+        while (remaining > 0) {
+            val n = input.read(buf, 0, min(buf.size.toLong(), remaining).toInt())
+            if (n < 0) break
+            out.write(buf, 0, n)
+            remaining -= n
+        }
+        skipFully(input, dataBlocks - size)
+        return out.toByteArray()
+    }
+
+    private fun copyEntryData(input: InputStream, out: FileOutputStream, size: Long, dataBlocks: Long) {
+        val buf = ByteArray(65536)
+        var remaining = size
+        while (remaining > 0) {
+            val n = input.read(buf, 0, min(buf.size.toLong(), remaining).toInt())
+            if (n < 0) break
+            out.write(buf, 0, n)
+            remaining -= n
+        }
+        skipFully(input, dataBlocks - size)
+    }
+
+    private fun skipFully(input: InputStream, bytes: Long) {
+        var remaining = bytes
+        val buf = ByteArray(8192)
+        while (remaining > 0) {
+            val n = input.read(buf, 0, min(buf.size.toLong(), remaining).toInt())
+            if (n < 0) break
+            remaining -= n
+        }
+    }
+
+    // 装后修补：DNS、hosts、tmp 权限（Alpine 自带 resolv.conf 多半没可用 nameserver）
+    private fun patchRootfs(ctx: Context, root: File) {
+        val etc = File(root, "etc")
+        etc.mkdirs()
+        val resolv = File(etc, "resolv.conf")
+        deleteTree(resolv)
+        val dns = systemDns(ctx).ifEmpty { listOf("223.5.5.5", "8.8.8.8") }
+        resolv.writeText(dns.joinToString("") { "nameserver $it\n" })
+        val hosts = File(etc, "hosts")
+        val hostsText = if (hosts.isFile && !Files.isSymbolicLink(hosts.toPath()))
+            hosts.readText() else ""
+        val sb = StringBuilder(hostsText)
+        if (!hostsText.contains("127.0.0.1")) sb.append("127.0.0.1 localhost\n")
+        if (!hostsText.contains("::1")) sb.append("::1 localhost\n")
+        if (Files.isSymbolicLink(hosts.toPath())) hosts.delete()
+        hosts.writeText(sb.toString())
+        for (dirName in listOf("tmp", "var/tmp")) {
+            val dir = File(root, dirName)
+            dir.mkdirs()
+            chmodQuiet(dir, 1023) // 01777
+        }
+        val rootHome = File(root, "root")
+        rootHome.mkdirs()
+        chmodQuiet(rootHome, 448) // 0700
+        File(root, "workspace").mkdirs()
+    }
+
+    private fun systemDns(ctx: Context): List<String> {
+        return try {
+            val cm = ctx.getSystemService(ConnectivityManager::class.java) ?: return emptyList()
+            val network = cm.activeNetwork ?: return emptyList()
+            val props = cm.getLinkProperties(network) ?: return emptyList()
+            props.dnsServers.mapNotNull { it.hostAddress }.take(3)
+        } catch (e: Exception) {
+            emptyList()
+        }
+    }
+
+    // 执行一条命令：proot 逐行 exec，60 秒超时用 SIGQUIT 回收（直接杀会留孤儿进程）
+    fun exec(ctx: Context, command: String, cwd: String = "/root",
+             timeoutSeconds: Long = 60, terminal: Boolean = false): Result {
+        if (!isInstalled(ctx)) {
+            throw RuntimeException("本地 Linux 还没安装，先去设置 → 本地Linux 安装。")
+        }
+        if (!isSupported(ctx)) {
+            throw RuntimeException("这台手机不支持本地 Linux（只支持 arm64 架构的手机）。")
+        }
+        val base = baseDir(ctx)
+        val tmp = tmpDir(ctx)
+        tmp.mkdirs()
+        workspaceDir(ctx).mkdirs()
+        prepareTalloc(ctx, tmp)
+        val nativeDir = nativeLibDir(ctx)
+        val rootfs = rootfsDir(ctx)
+        val shell = if (File(rootfs, "bin/bash").canExecute()) "/bin/bash" else "/bin/sh"
+        val startDir = cwd.ifEmpty { "/root" }
+        val guestEnv = mutableListOf(
+            "/usr/bin/env", "-i",
+            "HOME=/root",
+            "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            "LANG=C.UTF-8"
+        )
+        if (terminal) guestEnv.add("TERM=xterm-256color")
+        val argv = mutableListOf(
+            File(nativeDir, "libproot_exec.so").absolutePath,
+            "--root-id",
+            "--link2symlink",
+            "--kill-on-exit",
+            "-r", rootfs.absolutePath,
+            "-w", startDir,
+            "-b", workspaceDir(ctx).absolutePath + ":/workspace",
+            "-b", "/dev",
+            "-b", "/proc",
+            "-b", "/sys"
+        )
+        argv.addAll(guestEnv)
+        argv.add(shell)
+        argv.add("-lc")
+        // 跑完打印当前目录标记，终端靠它保持 cd 状态
+        argv.add("cd -- \"\$1\" 2>/dev/null || cd /root; eval \"\$2\"; __ec=\$?; " +
+            "printf '\\n__JIDIR__%s\\n' \"\$PWD\"; exit \$__ec")
+        argv.add("sh")
+        argv.add(startDir)
+        argv.add(command)
+
+        // 经 /system/bin/sh 启动：清掉 ART 继承的信号屏蔽，proot 才能收到停止信号
+        val builder = ProcessBuilder(listOf("/system/bin/sh", "-c", "exec \"\$@\"", "sh") + argv)
+        builder.directory(base)
+        val env = builder.environment()
+        env["PROOT_LOADER"] = File(nativeDir, "libproot_loader.so").absolutePath
+        env["PROOT_TMP_DIR"] = tmp.absolutePath
+        env["TMPDIR"] = tmp.absolutePath
+        env["LD_LIBRARY_PATH"] = tmp.absolutePath + ":" + nativeDir.absolutePath
+        val process = try {
+            builder.start()
+        } catch (e: Exception) {
+            throw RuntimeException("本地 Linux 启动失败：" + (e.message ?: "proot 跑不起来"))
+        }
+        try {
+            process.outputStream.close()
+        } catch (e: Exception) {
+        }
+        val outBuf = BoundedBuffer(MAX_OUTPUT_BYTES)
+        val errBuf = BoundedBuffer(MAX_OUTPUT_BYTES)
+        val outThread = Thread { readStream(process.inputStream, outBuf) }
+        val errThread = Thread { readStream(process.errorStream, errBuf) }
+        outThread.start()
+        errThread.start()
+        val finished = process.waitFor(timeoutSeconds, TimeUnit.SECONDS)
+        var timedOut = false
+        if (!finished) {
+            timedOut = true
+            quitProcess(process)
+        }
+        outThread.join(3000)
+        errThread.join(3000)
+        val exitCode = try {
+            process.exitValue()
+        } catch (e: Exception) {
+            -1
+        }
+        var stdout = outBuf.text()
+        val stderr = errBuf.text()
+        var newCwd = startDir
+        val marker = "\n__JIDIR__"
+        val markerIdx = stdout.lastIndexOf(marker)
+        if (markerIdx >= 0) {
+            val tail = stdout.substring(markerIdx + marker.length)
+            val dir = tail.substringBefore("\n").trimmed()
+            if (dir.startsWith("/")) newCwd = dir
+            stdout = stdout.substring(0, markerIdx)
+            if (stdout.isNotEmpty() && !stdout.endsWith("\n")) stdout += "\n"
+        }
+        val sb = StringBuilder()
+        if (stdout.isNotEmpty()) sb.append(stdout)
+        if (stderr.isNotEmpty()) {
+            if (sb.isNotEmpty() && !sb.endsWith("\n")) sb.append("\n")
+            sb.append(stderr)
+        }
+        if (outBuf.truncated || errBuf.truncated) {
+            if (sb.isNotEmpty() && !sb.endsWith("\n")) sb.append("\n")
+            sb.append("[输出太长，只显示了前面一部分]\n")
+        }
+        if (timedOut) {
+            if (sb.isNotEmpty() && !sb.endsWith("\n")) sb.append("\n")
+            sb.append("[命令跑了 $timeoutSeconds 秒还没完，已停掉。长命令请放到后台跑（比如 nohup ... &），再查结果。]\n")
+        }
+        if (sb.isEmpty()) sb.append("（命令执行完了，没有输出）\n")
+        if (!timedOut && exitCode != 0 && exitCode != -1) {
+            if (!sb.endsWith("\n")) sb.append("\n")
+            sb.append("[退出码 $exitCode]\n")
+        }
+        return Result(sb.toString(), exitCode, newCwd, timedOut)
+    }
+
+    private class BoundedBuffer(private val cap: Int) {
+        private val buf = ByteArrayOutputStream()
+        var truncated = false
+            private set
+
+        @Synchronized
+        fun write(bytes: ByteArray, length: Int) {
+            val room = cap - buf.size()
+            if (room <= 0) {
+                truncated = true
+                return
+            }
+            if (length > room) {
+                buf.write(bytes, 0, room)
+                truncated = true
+            } else {
+                buf.write(bytes, 0, length)
+            }
+        }
+
+        @Synchronized
+        fun text(): String = buf.toString("UTF-8")
+    }
+
+    private fun readStream(input: InputStream, buf: BoundedBuffer) {
+        try {
+            val chunk = ByteArray(8192)
+            while (true) {
+                val n = input.read(chunk)
+                if (n < 0) break
+                buf.write(chunk, n)
+            }
+        } catch (e: Exception) {
+        }
+    }
+
+    // 超时回收：SIGQUIT 让 proot 杀光并回收全部 guest 子进程，再不行才强杀
+    private fun quitProcess(process: Process) {
+        val pid = processPid(process)
+        if (pid > 0) {
+            try {
+                Os.kill(pid, OsConstants.SIGQUIT)
+            } catch (e: Exception) {
+            }
+        }
+        if (!process.waitFor(3, TimeUnit.SECONDS)) {
+            try {
+                process.destroyForcibly()
+            } catch (e: Exception) {
+            }
+            process.waitFor(2, TimeUnit.SECONDS)
+        }
+    }
+
+    private fun processPid(process: Process): Int {
+        try {
+            val method = process.javaClass.getMethod("pid")
+            val value = method.invoke(process)
+            if (value is Number) return value.toInt()
+        } catch (e: Exception) {
+        }
+        try {
+            val field = process.javaClass.getDeclaredField("pid")
+            field.isAccessible = true
+            return field.getInt(process)
+        } catch (e: Exception) {
+        }
+        val match = Regex("pid=(\\d+)").find(process.toString())
+        return match?.groupValues?.get(1)?.toIntOrNull() ?: -1
+    }
+
+    // proot 要的库名是 libtalloc.so.2，安卓打包只认 lib*.so，运行时拷一份改名
+    private fun prepareTalloc(ctx: Context, tmp: File) {
+        val src = File(nativeLibDir(ctx), "libtalloc.so")
+        val dest = File(tmp, "libtalloc.so.2")
+        if (!src.exists()) return
+        if (dest.exists() && dest.length() == src.length()) return
+        src.inputStream().use { ins ->
+            FileOutputStream(dest).use { outs -> ins.copyTo(outs) }
+        }
+    }
+}
+
 /// App 工具：模型在聊天里能自己调用的能力，执行结果喂回模型继续下一步
 object AppTools {
     fun definitions(store: Store? = null): JSONArray {
@@ -1717,6 +2394,11 @@ object AppTools {
         fun str(desc: String) = JSONObject().put("type", "string").put("description", desc)
         val arr = definitionsBase()
         val ssh = store?.activeSSH
+        if (store != null && store.linuxAIEnabled && store.linuxInstalledVersion != null) {
+            arr.put(tool("shell_exec",
+                "在手机本地 Linux（Alpine）里执行一条命令，返回输出。可以 apk add 装软件（比如 apk add python3），工作区是 /workspace，文件放那里。只在用户要求跑命令、装软件、处理文件、查系统状态时用；普通聊天不要用。命令一条一行，单条最多跑 60 秒，长命令放后台跑再查结果。删文件等危险操作先在回复里说明再执行。",
+                JSONObject().put("command", str("要执行的命令")), listOf("command")))
+        }
         if (store != null && store.sshAIEnabled && ssh != null) {
             arr.put(tool("ssh_exec",
                 "在用户服务器「${ssh.name}」上通过 SSH 执行一条命令，返回输出。只在用户要求操作服务器/云电脑、查服务器状态、跑脚本时用；普通聊天不要用。命令一条一行，长命令放后台跑再查结果。删文件、改配置等危险操作先在回复里说明再执行。",
@@ -1756,6 +2438,7 @@ object AppTools {
             "generate_image" -> "生成图片"
             "current_time" -> "看当前时间"
             "ssh_exec" -> "在服务器上执行命令"
+            "shell_exec" -> "在本地Linux执行命令"
             else -> name
         }
     }
@@ -1832,6 +2515,21 @@ object AppTools {
                             "SSH 执行失败：" + friendlySSHError(e)
                         } finally {
                             conn.disconnect()
+                        }
+                    }
+                }
+            }
+            "shell_exec" -> {
+                val command = args.optString("command").trimmed()
+                when {
+                    !store.linuxAIEnabled || store.linuxInstalledVersion == null ->
+                        "本地 Linux 没开启或没安装，如实告诉用户去设置 → 本地Linux 安装并打开「允许AI使用本地Linux」。"
+                    command.isEmpty() -> "命令是空的，没执行。"
+                    else -> withContext(Dispatchers.IO) {
+                        try {
+                            store.linuxExec(command).output.take(8000)
+                        } catch (e: Exception) {
+                            "本地 Linux 执行失败：" + (e.message ?: "命令没跑起来")
                         }
                     }
                 }
@@ -2965,6 +3663,7 @@ val HELP_SECTIONS = listOf(
     "助手预设" to "主页和新对话页可以点选助手：翻译官、写作助手、编程助手、文案策划、学习导师、生活助手，选了就按它的身份开新对话。也能在设置 → 助手预设里自己新增、删除。全局系统提示词仍然最高优先级，叠加在预设之上。",
     "长期记忆" to "设置 → 长期记忆打开后，可以手动添加、删除要记住的事；聊天里直接说「记住：我不吃香菜」也会自动存。开启时每轮都会带上，AI 回答会自然用上。关掉开关就不带了，存的内容还在。",
     "SSH" to "设置 → SSH：添加服务器，填名字、地址、端口（默认 22）、用户名和密码，点一套设为当前服务器。点「打开SSH终端」可以自己逐行输命令看输出。打开「允许AI使用SSH」后，聊天里让 AI 查服务器状态、跑命令，它会自己连上去执行；关掉开关 AI 就用不了。密码只保存在本机，不会进导出配置。例子：连云电脑填它的地址和登录用户名密码；连自己的服务器填服务器 IP 或域名。连不上先检查地址、端口、用户名密码对不对，机器开没开机。",
+    "本地Linux" to "设置 → 本地Linux：点「安装Linux环境」，下载约 4MB 装好后，手机里就有一个真 Linux（Alpine 系统），不用联网也能跑命令。点「打开Linux终端」自己逐行输命令，cd 能保持目录，clear 清屏。打开「允许AI使用本地Linux」后，聊天里让 AI 跑命令、装软件、处理文件，它会自己在本地 Linux 里执行；关掉开关 AI 就用不了。装软件用 apk，比如 apk add python3、apk add curl，第一次装先跑 apk update。文件放 /workspace，那里是工作区：删除或重装 Linux 环境，/workspace 里的文件都保留。注意：它是假 root（看起来是管理员，实际还是 App 的权限），改不了手机系统；装大软件时别切到后台，系统可能会把进程杀掉；单条命令最多跑 60 秒，长命令放后台跑（nohup ... &）再查结果。apk 下载慢可以换清华源：sed -i 's|dl-cdn.alpinelinux.org|mirrors.tuna.tsinghua.edu.cn|g' /etc/apk/repositories。",
     "朗读与语音输入" to "长按 AI 的回复点「朗读」可以听它读出来，再长按点「停止朗读」停下。输入框旁边的麦克风按钮是语音输入，第一次用要给麦克风权限，说完自动变成文字，检查一下再发送。",
     "反馈与分享" to "设置 → 关于：点「反馈」提交问题，写清怎么复现；点「分享」把下载链接发给朋友。"
 )
@@ -3081,8 +3780,11 @@ val withTools = JSONArray()
 val sshNote = if (store.sshAIEnabled && store.activeSSH != null)
 "你还有 ssh_exec 工具，可以在用户服务器「${store.activeSSH!!.name}」上执行命令。用户让你操作服务器/云电脑、查状态、跑脚本时用它；普通聊天不要用。危险操作（删文件、改配置、重启服务）先说明再执行，执行完把关键输出如实汇报，不要编造结果。"
 else ""
+val linuxNote = if (store.linuxAIEnabled && store.linuxInstalledVersion != null)
+"你还有 shell_exec 工具，可以在手机本地 Linux（Alpine）里执行命令：apk add 装软件（先 apk update），工作区 /workspace 放文件。用户让你跑命令、装软件、处理文件、查系统状态时用它；普通聊天不要用。危险操作（删文件、改系统配置）先说明再执行，执行完把关键输出如实汇报，不要编造结果。"
+else ""
 withTools.put(JSONObject().put("role", "system")
-.put("content", "你可以使用工具完成任务：打开链接、下载蓝奏云文件、生成 Excel/Word 等文件、生成图片。只在用户的要求确实需要时才用工具（比如给了链接、要文件、要查东西）；普通聊天、简单问题直接回答，不要自己去搜、不要打开用户没给的链接。需要时一步步做完再给最终答案；不要说你打不开链接、做不了文件。" + sshNote))
+.put("content", "你可以使用工具完成任务：打开链接、下载蓝奏云文件、生成 Excel/Word 等文件、生成图片。只在用户的要求确实需要时才用工具（比如给了链接、要文件、要查东西）；普通聊天、简单问题直接回答，不要自己去搜、不要打开用户没给的链接。需要时一步步做完再给最终答案；不要说你打不开链接、做不了文件。" + sshNote + linuxNote))
 for (i in 0 until history.length()) withTools.put(history.get(i))
 while (history.length() > 0) history.remove(0)
 for (i in 0 until withTools.length()) history.put(withTools.get(i))
@@ -4928,6 +5630,147 @@ fun SSHTerminalDialog(store: Store, server: SSHServer, onDismiss: () -> Unit) {
     }
 }
 
+
+@Composable
+fun LinuxTerminalDialog(store: Store, onDismiss: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    var output by remember {
+        mutableStateOf(
+            "本地 Linux（Alpine ${LocalLinux.ALPINE_VERSION}），输入命令回车执行。\n" +
+                "装软件：apk add python3；工作区在 /workspace，删环境也不会丢。\n"
+        )
+    }
+    var input by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var cwd by remember { mutableStateOf("/root") }
+    var lastCommand by remember { mutableStateOf("") }
+    val scrollState = rememberScrollState()
+    val shortcuts = listOf(
+        "ls -la", "pwd", "whoami", "df -h", "free -m", "uname -a", "apk --version"
+    )
+
+    fun append(text: String) {
+        output += if (output.isEmpty() || output.endsWith("\n")) text else "\n" + text
+        if (!output.endsWith("\n")) output += "\n"
+    }
+
+    fun runCommand(raw: String) {
+        val cmd = raw.trimmed()
+        if (cmd.isEmpty() || busy) return
+        input = ""
+        when (cmd) {
+            "clear" -> {
+                output = ""
+                return
+            }
+            "exit", "quit" -> {
+                onDismiss()
+                return
+            }
+        }
+        lastCommand = cmd
+        append("$ " + cmd)
+        busy = true
+        scope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    store.linuxExec(cmd, cwd, terminal = true)
+                }
+                cwd = result.cwd
+                append(result.output)
+            } catch (e: Exception) {
+                append(e.message ?: "命令没跑起来，再试一次。")
+            }
+            busy = false
+        }
+    }
+
+    LaunchedEffect(output) {
+        if (scrollState.maxValue != Int.MAX_VALUE) {
+            scrollState.animateScrollTo(scrollState.maxValue)
+        }
+    }
+
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        AppBackdrop {
+            Column(Modifier.fillMaxSize().imePadding()) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("‹", fontSize = 30.sp, color = Color(0xFF007AFF),
+                        modifier = Modifier.clickable { onDismiss() }.padding(horizontal = 6.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text("Linux 终端", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            if (busy) "执行中…" else "Alpine ${LocalLinux.ALPINE_VERSION} · $cwd",
+                            fontSize = 12.sp, color = Color.Gray,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    if (busy) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                }
+                Box(
+                    Modifier.weight(1f).fillMaxWidth().padding(horizontal = 14.dp)
+                        .glass(16).padding(12.dp)
+                ) {
+                    SelectionContainer {
+                        Text(
+                            output.ifEmpty { "输入命令回车执行，比如 ls -la" },
+                            fontSize = 13.sp,
+                            fontFamily = FontFamily.Monospace,
+                            modifier = Modifier.fillMaxSize().verticalScroll(scrollState)
+                        )
+                    }
+                }
+                Row(
+                    Modifier.fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    for (cmd in shortcuts) {
+                        Text(
+                            cmd, fontSize = 13.sp, color = Color(0xFF007AFF),
+                            fontFamily = FontFamily.Monospace,
+                            modifier = Modifier.glass(12)
+                                .clickable(enabled = !busy) { runCommand(cmd) }
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                        )
+                    }
+                    Text(
+                        "clear", fontSize = 13.sp, color = Color(0xFF007AFF),
+                        fontFamily = FontFamily.Monospace,
+                        modifier = Modifier.glass(12)
+                            .clickable(enabled = !busy) { runCommand("clear") }
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                    )
+                    if (lastCommand.isNotEmpty()) {
+                        Text(
+                            "↑ 上一条", fontSize = 13.sp, color = Color(0xFF007AFF),
+                            modifier = Modifier.glass(12)
+                                .clickable(enabled = !busy) { input = lastCommand }
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                        )
+                    }
+                }
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(Modifier.weight(1f)) {
+                        PlainField(input, { input = it }, "输入命令，比如 apk add python3")
+                    }
+                    TextButton(enabled = !busy && input.trimmed().isNotEmpty(),
+                        onClick = { runCommand(input) }) {
+                        Text("执行", color = Color(0xFF007AFF), fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+        }
+    }
+}
+
 @Composable
 fun SettingsScreen(store: Store, onDone: () -> Unit) {
     val ctx = LocalContext.current
@@ -4955,6 +5798,13 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
     var addingSSH by remember { mutableStateOf(false) }
     var deletingSSH by remember { mutableStateOf<SSHServer?>(null) }
     var showSSHTerminal by remember { mutableStateOf(false) }
+    var showLinuxTerminal by remember { mutableStateOf(false) }
+    var confirmDeleteLinux by remember { mutableStateOf(false) }
+    var linuxSize by remember { mutableStateOf<Long?>(null) }
+    LaunchedEffect(store.linuxInstalledVersion) {
+        linuxSize = if (store.linuxInstalledVersion != null)
+            withContext(Dispatchers.IO) { store.linuxSize() } else null
+    }
 
     val effortLabels = listOf(
         "auto" to "自动（模型默认）",
@@ -5294,6 +6144,71 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 }) { Text("打开SSH终端", color = Color(0xFF007AFF)) }
             }
 
+            SectionCard("本地Linux", footer = "装好后手机里就有个真 Linux（Alpine），能 apk 装软件。/workspace 是工作区，删除或重装环境都保留。打开开关后，AI 才能在聊天里用本地 Linux。") {
+                Text(
+                    when {
+                        store.linuxInstalling -> store.linuxInstallStatus.ifEmpty { "正在安装…" }
+                        store.linuxInstalledVersion != null ->
+                            "已安装 Alpine ${store.linuxInstalledVersion}" +
+                                (linuxSize?.let { " · 占用 " + LocalLinux.formatSize(it) } ?: "")
+                        else -> "未安装。安装约下载 4MB，装好后不用联网也能跑命令。"
+                    },
+                    fontSize = 14.sp, color = Color.Gray
+                )
+                if (store.linuxInstalling) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(10.dp))
+                        Text("安装中，别关 App…", fontSize = 14.sp, color = Color.Gray)
+                    }
+                }
+                TextButton(enabled = !store.linuxInstalling, onClick = {
+                    store.linuxInstalling = true
+                    store.linuxInstallStatus = "正在准备安装…"
+                    AppScope.scope.launch {
+                        try {
+                            withContext(Dispatchers.IO) {
+                                store.linuxInstall { msg -> store.linuxInstallStatus = msg }
+                            }
+                            store.updateLinuxInstalledVersion(LocalLinux.ALPINE_VERSION)
+                            status = "本地 Linux 安装完成"
+                            Toast.makeText(ctx, "本地 Linux 安装完成", Toast.LENGTH_SHORT).show()
+                        } catch (e: Exception) {
+                            val msg = e.message ?: "安装失败，检查网络后再试。"
+                            status = msg
+                            Toast.makeText(ctx, msg, Toast.LENGTH_LONG).show()
+                        }
+                        store.linuxInstalling = false
+                    }
+                }) {
+                    Text(
+                        if (store.linuxInstalledVersion != null) "重新安装Linux环境" else "安装Linux环境",
+                        color = Color(0xFF007AFF)
+                    )
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("允许AI使用本地Linux", modifier = Modifier.weight(1f))
+                    Switch(
+                        checked = store.linuxAIEnabled,
+                        onCheckedChange = { store.updateLinuxAIEnabled(it) }
+                    )
+                }
+                TextButton(onClick = {
+                    if (store.linuxInstalledVersion == null) {
+                        status = "先安装 Linux 环境"
+                        Toast.makeText(ctx, "先安装 Linux 环境", Toast.LENGTH_SHORT).show()
+                    } else {
+                        showLinuxTerminal = true
+                    }
+                }) { Text("打开Linux终端", color = Color(0xFF007AFF)) }
+                if (store.linuxInstalledVersion != null) {
+                    TextButton(enabled = !store.linuxInstalling,
+                        onClick = { confirmDeleteLinux = true }) {
+                        Text("删除Linux环境", color = Color.Red)
+                    }
+                }
+            }
+
             SectionCard("") {
                 Text(
                     "清空所有对话", color = Color.Red, fontSize = 16.sp,
@@ -5329,7 +6244,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 TextButton(onClick = { showHelp = true }) { Text("▤  说明", color = Color(0xFF007AFF)) }
                 Row(Modifier.fillMaxWidth()) {
                     Text("版本", modifier = Modifier.weight(1f))
-                    Text("1.7.1", color = Color.Gray)
+                    Text("1.8.0", color = Color.Gray)
                 }
             }
             Spacer(Modifier.height(24.dp))
@@ -5362,6 +6277,29 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
         store.activeSSH?.let { sv ->
             SSHTerminalDialog(store, sv) { showSSHTerminal = false }
         }
+    }
+    if (showLinuxTerminal) {
+        LinuxTerminalDialog(store) { showLinuxTerminal = false }
+    }
+    if (confirmDeleteLinux) {
+        AlertDialog(
+            onDismissRequest = { confirmDeleteLinux = false },
+            title = { Text("删除Linux环境") },
+            text = { Text("确定删除本地 Linux 环境吗？装过的软件会一起没掉，/workspace 工作区里的文件会保留，重新安装后还在。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmDeleteLinux = false
+                    AppScope.scope.launch {
+                        withContext(Dispatchers.IO) { store.linuxDelete() }
+                        store.updateLinuxInstalledVersion(null)
+                        status = "本地 Linux 环境已删除，/workspace 文件保留"
+                    }
+                }) { Text("删除", color = Color.Red) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDeleteLinux = false }) { Text("取消") }
+            }
+        )
     }
     if (showHelp) {
         Dialog(onDismissRequest = { showHelp = false },
