@@ -2116,6 +2116,50 @@ struct ChatView: View {
     }
 
     var body: some View {
+        chatArea
+        .safeAreaInset(edge: .bottom, spacing: 0) { inputBar }
+        .background { AppBackdrop() }
+        .navigationTitle(conversation?.title ?? "对话")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .navigationBarTrailing) {
+                Menu {
+                    ForEach(settings.providers) { p in
+                        Button {
+                            settings.activeID = p.id
+                            lastUsage = nil
+                        } label: {
+                            Label("\(p.name) · \(p.model.isEmpty ? "未选模型" : p.model)",
+                                  systemImage: p.id == settings.activeID ? "checkmark.circle.fill" : "circle")
+                        }
+                    }
+                    Divider()
+                    Button { showSettings = true } label: { Label("管理服务商", systemImage: "gearshape") }
+                } label: {
+                    HStack(spacing: 2) {
+                        Text(settings.active.name).font(.subheadline)
+                        Image(systemName: "chevron.down").font(.caption2)
+                    }
+                }
+            }
+        }
+        .sheet(isPresented: $showSettings) { SettingsView(onClearAll: nil) }
+        .onChange(of: pickerItems) { items in
+            Task { await loadPicked(items) }
+        }
+        .onChange(of: voice.transcript) { t in
+            if voice.isRecording || !t.isEmpty {
+                input = voiceBaseText + t
+            }
+        }
+        .onDisappear {
+            voice.stop()
+            speaker.stop()
+        }
+    }
+
+    // 拆出来单独算，body 太长编译器类型检查会超时
+    private var chatArea: some View {
         VStack(spacing: 0) {
             ScrollViewReader { proxy in
                 ScrollView {
@@ -2239,45 +2283,6 @@ struct ChatView: View {
                     // 键盘弹起时不额外滚动，消息随键盘一起动，速度一致
                 }
             }
-        }
-        .safeAreaInset(edge: .bottom, spacing: 0) { inputBar }
-        .background { AppBackdrop() }
-        .navigationTitle(conversation?.title ?? "对话")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .navigationBarTrailing) {
-                Menu {
-                    ForEach(settings.providers) { p in
-                        Button {
-                            settings.activeID = p.id
-                            lastUsage = nil
-                        } label: {
-                            Label("\(p.name) · \(p.model.isEmpty ? "未选模型" : p.model)",
-                                  systemImage: p.id == settings.activeID ? "checkmark.circle.fill" : "circle")
-                        }
-                    }
-                    Divider()
-                    Button { showSettings = true } label: { Label("管理服务商", systemImage: "gearshape") }
-                } label: {
-                    HStack(spacing: 2) {
-                        Text(settings.active.name).font(.subheadline)
-                        Image(systemName: "chevron.down").font(.caption2)
-                    }
-                }
-            }
-        }
-        .sheet(isPresented: $showSettings) { SettingsView(onClearAll: nil) }
-        .onChange(of: pickerItems) { items in
-            Task { await loadPicked(items) }
-        }
-        .onChange(of: voice.transcript) { t in
-            if voice.isRecording || !t.isEmpty {
-                input = voiceBaseText + t
-            }
-        }
-        .onDisappear {
-            voice.stop()
-            speaker.stop()
         }
     }
 
