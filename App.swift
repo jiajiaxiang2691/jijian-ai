@@ -31,7 +31,8 @@ struct AppBackdrop: View {
                 .offset(x: 140, y: -60)
         }
         .drawingGroup()
-        .ignoresSafeArea()
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .ignoresSafeArea(.all)
     }
 }
 
@@ -2116,9 +2117,11 @@ struct ChatView: View {
     }
 
     var body: some View {
-        chatArea
+        ZStack {
+            AppBackdrop()
+            chatArea
+        }
         .safeAreaInset(edge: .bottom, spacing: 0) { inputBar }
-        .background { AppBackdrop() }
         .navigationTitle(conversation?.title ?? "对话")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -2231,8 +2234,6 @@ struct ChatView: View {
                         Color.clear.frame(height: 1).id("bottom")
                     }
                     .padding()
-                    .animation(.spring(response: 0.38, dampingFraction: 0.86),
-                               value: conversation?.messages.count)
                 }
                 .scrollDismissesKeyboard(.interactively)
                 .simultaneousGesture(
@@ -2999,7 +3000,7 @@ streamTask = nil
             let box = RevealBox()
             let drip = Task { @MainActor in
                 while !box.done || !box.content.isEmpty || !box.reasoning.isEmpty {
-                    try? await Task.sleep(nanoseconds: 50_000_000)
+                    try? await Task.sleep(nanoseconds: 130_000_000)
                     if Task.isCancelled {
                         let c = box.content, r = box.reasoning
                         box.content = ""; box.reasoning = ""
@@ -3014,7 +3015,7 @@ streamTask = nil
                     }
                     var c = "", r = ""
                     if !box.content.isEmpty {
-                        let n = min(box.content.count, box.done ? max(12, box.content.count / 2) : max(3, box.content.count / 3))
+                        let n = min(box.content.count, box.done ? max(12, box.content.count / 2) : max(8, box.content.count / 2))
                         c = String(box.content.prefix(n))
                         box.content.removeFirst(n)
                     }

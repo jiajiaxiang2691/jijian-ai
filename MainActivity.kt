@@ -3714,7 +3714,7 @@ else listState.scrollToItem(count - 1, Int.MAX_VALUE / 2)
 
 // 打开旧对话直接停在最新消息
 LaunchedEffect(conversationID) {
-delay(50)
+delay(130)
 scrollToBottom()
 delay(300)
 scrollToBottom()
@@ -3820,7 +3820,7 @@ var pendingReasoning = ""
 var streamDone = false
 val drip = scope.launch {
 while (true) {
-delay(50)
+delay(130)
 var c = ""
 var r = ""
 var finished = false
@@ -6244,7 +6244,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 TextButton(onClick = { showHelp = true }) { Text("▤  说明", color = Color(0xFF007AFF)) }
                 Row(Modifier.fillMaxWidth()) {
                     Text("版本", modifier = Modifier.weight(1f))
-                    Text("1.8.0", color = Color.Gray)
+                    Text("1.8.1", color = Color.Gray)
                 }
             }
             Spacer(Modifier.height(24.dp))
