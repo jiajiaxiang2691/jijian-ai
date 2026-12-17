@@ -26,6 +26,7 @@ targets:
       - package: ZIPFoundation
         product: ZIPFoundation
       - sdk: libsqlite3.tbd
+      - sdk: libresolv.tbd
     info:
       path: Sources/Info.plist
       properties:
