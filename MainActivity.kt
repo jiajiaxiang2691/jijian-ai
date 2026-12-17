@@ -378,7 +378,7 @@ prefs.edit().putString("customPresets", arr.toString()).apply()
 }
 
 // 长期记忆
-fun setMemoryEnabled(v: Boolean) {
+fun updateMemoryEnabled(v: Boolean) {
 memoryEnabled = v
 prefs.edit().putBoolean("memoryEnabled", v).apply()
 }
@@ -3397,7 +3397,7 @@ text.startsWith("记住") && text.length > 2 -> text.drop(2)
 else -> null
 }?.trimmed()
 if (!rememberText.isNullOrEmpty()) {
-if (!store.memoryEnabled) store.setMemoryEnabled(true)
+if (!store.memoryEnabled) store.updateMemoryEnabled(true)
 if (store.addMemory(rememberText)) {
 Toast.makeText(ctx, "记住了", Toast.LENGTH_SHORT).show()
 }
@@ -4779,7 +4779,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                     Text("启用长期记忆", modifier = Modifier.weight(1f))
                     Switch(
                         checked = store.memoryEnabled,
-                        onCheckedChange = { store.setMemoryEnabled(it) }
+                        onCheckedChange = { store.updateMemoryEnabled(it) }
                     )
                 }
                 for (m in store.memories) {
