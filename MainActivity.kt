@@ -2284,7 +2284,7 @@ val HELP_SECTIONS = listOf(
     "第一次使用" to "点右上角齿轮进设置 → 添加服务商，填名字、sk（API Key）、接口地址，保存。再选聊天模型：点「获取模型列表」从列表里选，或手填模型名。回到聊天页就能聊了。",
     "服务商" to "可以存多套 sk。设置里点一套就切换，聊天页右上角也能切。点铅笔编辑名字、sk 和接口地址，左滑可以删。接口地址填中转站域名就行，App 会自动补全。",
     "聊天" to "回复是流式的，思考过程可以点开看。长按文字可以选中复制，自己发的也能选。退出聊天页面不会中断回复，回来就能看到。键盘开着时点一下聊天背景，键盘自动收起。",
-    "发图片、视频、文件" to "点输入框左边的 + ：发照片让 AI 看图；发视频会截取画面给 AI 看，自己发的视频点开能播放；发文件可以读文本、PDF、Word、Excel、PPT 里的文字。想要文件直接打字说「给我一个 Excel」「生成一个 Word 文档」，App 会把内容打包成真文件发给你，点文件卡片就能分享保存。复杂任务它会自己一步步做：打开链接、下载文件、整理成 Excel 一气呵成，步骤不在聊天里刷屏，只给你结果（模型不支持工具时自动退回普通聊天）。",
+    "发图片、视频、文件" to "点输入框左边的 + ：发照片让 AI 看图；发视频会截取画面给 AI 看，自己发的视频点开能播放；发文件可以读文本、PDF、Word、Excel、PPT 里的文字。想要文件直接打字说「给我一个 Excel」「生成一个 Word 文档」，App 会把内容打包成真文件发给你，点文件卡片就能分享保存。复杂任务它会自己一步步做：打开链接、下载文件、整理成 Excel 一气呵成，步骤不在聊天里刷屏，只给你结果（模型不支持工具时自动退回普通聊天；云电脑本地慢速模型会自动少带历史、链接先抓，只跑一轮，免得等太久）。",
     "打开链接" to "直接把链接发给 AI，App 会先打开网页把内容读给它，再回答你。需要提取码的下载页只能读到页面信息，下不了文件。",
     "生成图片" to "不用点按钮，直接打字说「生成一张图片：粉色的小猪」，App 自动在所有服务商里找能生图的模型。生成好的图片长按可以保存到相册和分享。sk 生不了图时 App 会自动换免费图源给你弄一张，不会让你空手。",
     "生成视频" to "直接打字说「生成一个视频：海边日落」，App 自动在所有服务商里找能生视频的模型。想指定规格写在话里，比如「横屏，15 秒」，不写默认竖屏 10 秒。附一张图再说生成视频，那张图会作首帧。生成好的视频点开播放，可以保存和分享。没有可用视频模型时，App 会直接回复「没有可用的视频模型」。",
@@ -2368,6 +2368,9 @@ store.touchConversations()
 fun generate(continueFrom: String? = null) {
 if (streamJob!= null) return
 val conv = store.conversation(conversationID)?: return
+// 云电脑本地慢速模型（如破甲14B）：不走工具循环，少带历史，链接由 App 先抓，只跑一轮流式
+val slowLocal = store.active.model.trimmed().lowercase().contains("pojia") ||
+store.active.baseURL.lowercase().contains(".ts.net")
 val history = JSONArray()
 val sys = store.systemPrompt.trimmed()
 if (sys.isNotEmpty()) {
@@ -2376,9 +2379,17 @@ JSONObject().put("role", "system")
 .put("content", "\n$sys")
 )
 }
-val payloads = conv.messages
+val window = conv.messages
 .filter {!(it.role == "assistant" && it.content.isEmpty()) && it.videoFile == null}
-.map { it.apiPayload()}
+.let { if (slowLocal) it.takeLast(12) else it }
+// 破甲是纯文字模型：旧对话里的图片不能带过去，否则直接报错；旧消息再截短防超时
+val payloads = window.mapIndexed { i, m ->
+if (slowLocal) {
+val text = if (m.role == "user") m.fullText() else m.content
+JSONObject().put("role", m.role)
+.put("content", if (i == window.size - 1) text else text.take(1500))
+} else m.apiPayload()
+}
 // 系统提示词提醒插在最后一条用户消息前
 val lastUserIdx = payloads.indexOfLast { it.optString("role") == "user"}
 payloads.forEachIndexed { i, p ->
@@ -2390,7 +2401,7 @@ JSONObject().put("role", "system")
 }
 history.put(p)
 }
-run {
+if (!slowLocal) run {
 val withTools = JSONArray()
 withTools.put(JSONObject().put("role", "system")
 .put("content", "你可以使用工具完成任务：打开链接、下载蓝奏云文件、生成 Excel/Word 等文件、生成图片。只在用户的要求确实需要时才用工具（比如给了链接、要文件、要查东西）；普通聊天、简单问题直接回答，不要自己去搜、不要打开用户没给的链接。需要时一步步做完再给最终答案；不要说你打不开链接、做不了文件。"))
@@ -2474,7 +2485,22 @@ else "正在等回复…已等 ${waited} 秒"
 try {
 // 工具循环：模型可以自己调 App 的能力，执行完喂回去继续，直到最终答案；
 // 模型不支持工具时自动退回普通聊天（链接预抓 + 流式），不报错卡死
-var useTools = true
+var useTools = !slowLocal
+if (slowLocal) {
+val lastUserText = conv.messages.lastOrNull { it.role == "user" }?.content ?: ""
+for (url in LinkFetcher.urls(lastUserText).take(1)) {
+if (LinkFetcher.isLanzou(url)) {
+val content = withContext(Dispatchers.IO) { LinkFetcher.downloadLanzou(url, LinkFetcher.extractCode(lastUserText)) }
+history.put(JSONObject().put("role", "user").put("content",
+content?.take(2000) ?: "【蓝奏云链接 $url 没下载下来，可能是提取码不对或被拦了，请如实告诉我，不要编造文件内容】"))
+continue
+}
+val page = withContext(Dispatchers.IO) { LinkFetcher.fetchText(url) }
+history.put(JSONObject().put("role", "user").put("content",
+if (page != null) "【我打开了链接 $url，网页内容如下，请根据它回答】\n${page.take(2000)}"
+else "【链接 $url 没打开，可能是要登录、提取码或被网站拦了，请如实告诉我，不要编造内容】"))
+}
+}
 var round = 0
 val signatures = mutableMapOf<String, Int>()
 var totalCalls = 0
@@ -4121,7 +4147,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 TextButton(onClick = { showHelp = true }) { Text("▤  说明", color = Color(0xFF007AFF)) }
                 Row(Modifier.fillMaxWidth()) {
                     Text("版本", modifier = Modifier.weight(1f))
-                    Text("1.6.56", color = Color.Gray)
+                    Text("1.6.57", color = Color.Gray)
                 }
             }
             Spacer(Modifier.height(24.dp))

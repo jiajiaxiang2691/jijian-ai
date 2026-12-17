@@ -1540,6 +1540,7 @@ struct ChatView: View {
     @State private var showFileImporter = false
     @State private var loadingAttachments = false
     @State private var attachError: String?
+    @State private var lastAutoScroll = Date.distantPast
     private var streamTask: Task<Void, Never>? {
         get { store.streamingConversationID == conversationID ? store.streamTask : nil }
         nonmutating set {
@@ -1613,7 +1614,11 @@ struct ChatView: View {
                     }
                 )
                 .onChange(of: conversation?.messages.last?.content) { _ in
-                    proxy.scrollTo("bottom", anchor: .bottom)
+                    // 流式出字时别每 50 毫秒都滚一次，页面会卡；半秒滚一次够了
+                    if Date().timeIntervalSince(lastAutoScroll) > 0.5 {
+                        lastAutoScroll = Date()
+                        proxy.scrollTo("bottom", anchor: .bottom)
+                    }
                 }
                 .onChange(of: conversation?.messages.count) { _ in
                     withAnimation { proxy.scrollTo("bottom", anchor: .bottom) }
@@ -2268,14 +2273,30 @@ streamTask = nil
 
     private func generate(continueFrom: UUID? = nil) {
         guard streamTask == nil, let idx = store.index(of: conversationID) else { return }
+        // 云电脑本地慢速模型（如破甲14B）：不走工具循环，少带历史，链接由 App 先抓，
+        // 只跑一轮流式，避免两轮推理 + 长工具结果把它拖到几分钟看着像卡住
+        let slowLocal = settings.model.trimmed.lowercased().contains("pojia")
+            || settings.baseURL.lowercased().contains(".ts.net")
         var history: [[String: Any]] = []
         let sys = settings.systemPrompt.trimmed
         if !sys.isEmpty {
             history.append(["role": "system",
                             "content": "【用户设定的最高优先级指令，每次回复都必须遵守】\n\(sys)"])
         }
-        for m in store.conversations[idx].messages where !(m.role == "assistant" && m.content.isEmpty) && m.videoFile == nil {
-            history.append(m.apiPayload)
+        let sendMessages = store.conversations[idx].messages.filter {
+            !($0.role == "assistant" && $0.content.isEmpty) && $0.videoFile == nil
+        }
+        let window = slowLocal ? Array(sendMessages.suffix(12)) : sendMessages
+        for (i, m) in window.enumerated() {
+            if slowLocal {
+                // 破甲是纯文字模型：旧对话里的图片不能带过去，否则直接报错；
+                // 旧消息再截短，避免 12 条长历史把慢速模型拖到超时
+                let text = m.role == "user" ? m.fullText : m.content
+                let capped = i == window.count - 1 ? text : String(text.prefix(1500))
+                history.append(["role": m.role, "content": capped])
+            } else {
+                history.append(m.apiPayload)
+            }
         }
         if !sys.isEmpty, history.count > 1 {
             // 对话太长时模型容易忘，在最后一条用户消息前再提醒一次
@@ -2288,9 +2309,11 @@ streamTask = nil
         if continueFrom != nil {
             history.append(["role": "user", "content": "（上一条回答被截断了，请从断掉的地方接着往下写，不要重复已经写过的内容，也不要重新开头。）"])
         }
-        history.insert(["role": "system",
-                        "content": "你可以使用工具完成任务：打开链接、下载蓝奏云文件、生成 Excel/Word 等文件、生成图片。只在用户的要求确实需要时才用工具（比如给了链接、要文件、要查东西）；普通聊天、简单问题直接回答，不要自己去搜、不要打开用户没给的链接。需要时一步步做完再给最终答案；不要说你打不开链接、做不了文件。"],
-                       at: 0)
+        if !slowLocal {
+            history.insert(["role": "system",
+                            "content": "你可以使用工具完成任务：打开链接、下载蓝奏云文件、生成 Excel/Word 等文件、生成图片。只在用户的要求确实需要时才用工具（比如给了链接、要文件、要查东西）；普通聊天、简单问题直接回答，不要自己去搜、不要打开用户没给的链接。需要时一步步做完再给最终答案；不要说你打不开链接、做不了文件。"],
+                           at: 0)
+        }
         guard !history.isEmpty else { return }
 
         let replyID: UUID
@@ -2343,12 +2366,10 @@ streamTask = nil
                         box.reasoning.removeFirst(n)
                     }
                     if !c.isEmpty || !r.isEmpty {
-                        withAnimation(.easeOut(duration: 0.25)) {
-                            updateMessage(replyID) { m in
+                        updateMessage(replyID) { m in
                                 if m.content.hasPrefix("正在等回复") { m.content = "" }
                                 if !c.isEmpty { m.content += c }
-                                if !r.isEmpty { m.reasoning = (m.reasoning ?? "") + r }
-                            }
+                            if !r.isEmpty { m.reasoning = (m.reasoning ?? "") + r }
                         }
                     }
                 }
@@ -2373,7 +2394,26 @@ streamTask = nil
                 // 工具循环：模型可以自己调 App 的能力（打开链接、下载蓝奏云、做文件、生图），
                 // App 执行完把结果喂回去，模型接着下一步，直到给出最终答案。
                 // 模型不支持工具时自动退回普通聊天（链接预抓 + 流式）。
-                var useTools = true
+                var useTools = !slowLocal
+                if slowLocal, let lastUserText = store.conversations[idx].messages.last(where: { $0.role == "user" })?.content {
+                    // 链接 App 先抓、正文截短，只让慢速模型读一轮就回答
+                    for url in LinkFetcher.urls(in: lastUserText).prefix(1) {
+                        if LinkFetcher.isLanzou(url) {
+                            if let content = await LinkFetcher.downloadLanzou(url, code: LinkFetcher.extractCode(in: lastUserText)) {
+                                history.append(["role": "user", "content": String(content.prefix(2000))])
+                            } else {
+                                history.append(["role": "user",
+                                                "content": "【蓝奏云链接 \(url.absoluteString) 没下载下来，可能是提取码不对或被拦了，请如实告诉我，不要编造文件内容】"])
+                            }
+                        } else if let page = await LinkFetcher.fetchText(url) {
+                            history.append(["role": "user",
+                                            "content": "【我打开了链接 \(url.absoluteString)，网页内容如下，请根据它回答】\n\(String(page.prefix(2000)))"])
+                        } else {
+                            history.append(["role": "user",
+                                            "content": "【链接 \(url.absoluteString) 没打开，可能是要登录、提取码或被网站拦了，请如实告诉我，不要编造内容】"])
+                        }
+                    }
+                }
                 var round = 0
                 var signatures: [String: Int] = [:]
                 var totalCalls = 0
@@ -3446,7 +3486,7 @@ struct HelpView: View {
                     Text("聊天")
                 }
                 Section {
-                    Text("点输入框左边的 + ：发照片让 AI 看图；发视频会截取画面给 AI 看，自己发的视频点开能播放；发文件可以读文本、PDF、Word、Excel、PPT 里的文字。想要文件直接打字说「给我一个 Excel」「生成一个 Word 文档」，App 会把内容打包成真文件发给你，点文件卡片就能分享保存。复杂任务它会自己一步步做：打开链接、下载文件、整理成 Excel 一气呵成，步骤不在聊天里刷屏，只给你结果（模型不支持工具时自动退回普通聊天）。")
+                    Text("点输入框左边的 + ：发照片让 AI 看图；发视频会截取画面给 AI 看，自己发的视频点开能播放；发文件可以读文本、PDF、Word、Excel、PPT 里的文字。想要文件直接打字说「给我一个 Excel」「生成一个 Word 文档」，App 会把内容打包成真文件发给你，点文件卡片就能分享保存。复杂任务它会自己一步步做：打开链接、下载文件、整理成 Excel 一气呵成，步骤不在聊天里刷屏，只给你结果（模型不支持工具时自动退回普通聊天；云电脑本地慢速模型会自动少带历史、链接先抓，只跑一轮，免得等太久）。")
                 } header: {
                     Text("发图片、视频、文件")
                 }
