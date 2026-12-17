@@ -17,8 +17,8 @@ targets:
       path: Sources/Info.plist
       properties:
         CFBundleDisplayName: 极简AI
-        CFBundleShortVersionString: "1.6.57"
-        CFBundleVersion: "81"
+        CFBundleShortVersionString: "1.7.0"
+        CFBundleVersion: "82"
         UILaunchScreen: {}
         UIApplicationSupportsIndirectInputEvents: true
         UISupportedInterfaceOrientations:
@@ -32,6 +32,8 @@ targets:
           NSAllowsArbitraryLoads: true
         ITSAppUsesNonExemptEncryption: false
         NSPhotoLibraryAddUsageDescription: 把生成的视频保存到相册
+        NSMicrophoneUsageDescription: 用麦克风把你说的话转成文字发消息
+        NSSpeechRecognitionUsageDescription: 把你说的话转成文字填进输入框
         CFBundleDevelopmentRegion: zh-Hans
         CFBundleLocalizations:
           - zh-Hans

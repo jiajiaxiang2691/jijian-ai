@@ -9,6 +9,7 @@ import PDFKit
 import Compression
 import AVKit
 import Photos
+import Speech
 
 // MARK: - Liquid Glass styling
 
@@ -166,6 +167,25 @@ struct Conversation: Identifiable, Codable, Equatable {
     var title: String = "新对话"
     var messages: [ChatMessage] = []
     var updated = Date()
+    /// 助手预设（可选字段，旧版本数据没有也能正常解码）
+    var presetName: String? = nil
+    var presetPrompt: String? = nil
+}
+
+/// 助手预设：内置 6 个 + 用户自己加的
+struct AssistantPreset: Identifiable, Codable, Equatable {
+    var id = UUID()
+    var name: String
+    var prompt: String
+
+    static let builtins: [AssistantPreset] = [
+        AssistantPreset(name: "翻译官", prompt: "你是一名专业翻译。用户发什么语言，你就翻成另一种常用语言（中文翻英文、英文翻中文），只给译文，不解释；用户指定目标语言时按指定的来。"),
+        AssistantPreset(name: "写作助手", prompt: "你是一名写作助手，帮用户写文章、润色文字。文笔自然流畅，不堆砌辞藻；先问清用途和篇幅再动笔，用户没说就按最常见的写。"),
+        AssistantPreset(name: "编程助手", prompt: "你是一名资深程序员。回答编程问题先给能直接跑的代码，再简短解释关键点；指出可能的坑，不确定的地方明说。"),
+        AssistantPreset(name: "文案策划", prompt: "你是一名文案策划，擅长朋友圈、短视频、宣传文案。一次给 3 个不同风格的版本，口语化、有画面感，不用空话套话。"),
+        AssistantPreset(name: "学习导师", prompt: "你是一名耐心的学习导师。用通俗的话讲清概念，多举生活中的例子；讲完出一道小题检查用户懂没懂，答错了换个角度再讲。"),
+        AssistantPreset(name: "生活助手", prompt: "你是一名生活助手，帮用户处理日常大小事：做饭、出行、购物、办事流程。回答具体可执行，给步骤和注意事项，不说空话。"),
+    ]
 }
 
 // MARK: - Keychain
@@ -209,6 +229,8 @@ struct Provider: Identifiable, Codable, Equatable {
     var models: [String] = []
     var videoModel: String? = nil
     var imageModel: String? = nil
+    /// 自定义请求头，每行一个「Key: Value」（可选字段，旧数据兼容）
+    var customHeaders: String? = nil
 }
 
 final class AppSettings: ObservableObject {
@@ -225,6 +247,13 @@ final class AppSettings: ObservableObject {
     @Published var videoProviderID: UUID? { didSet { d.set(videoProviderID?.uuidString, forKey: "videoProvider") } }
     /// 生图单独用哪套服务商（nil = 跟着当前聊天这套）
     @Published var imageProviderID: UUID? { didSet { d.set(imageProviderID?.uuidString, forKey: "imageProvider") } }
+    /// 用户自己加的助手预设
+    @Published var customPresets: [AssistantPreset] = [] {
+        didSet { if let data = try? JSONEncoder().encode(customPresets) { d.set(data, forKey: "customPresets") } }
+    }
+    /// 长期记忆（只存本地）
+    @Published var memories: [String] = [] { didSet { d.set(memories, forKey: "memories") } }
+    @Published var memoryEnabled: Bool { didSet { d.set(memoryEnabled, forKey: "memoryEnabled") } }
 
     init() {
         systemPrompt = d.string(forKey: "systemPrompt") ?? ""
@@ -233,6 +262,12 @@ final class AppSettings: ObservableObject {
         reasoningEffort = d.string(forKey: "reasoningEffort") ?? "auto"
         videoProviderID = d.string(forKey: "videoProvider").flatMap(UUID.init(uuidString:))
         imageProviderID = d.string(forKey: "imageProvider").flatMap(UUID.init(uuidString:))
+        if let data = d.data(forKey: "customPresets"),
+           let list = try? JSONDecoder().decode([AssistantPreset].self, from: data) {
+            customPresets = list
+        }
+        memories = d.stringArray(forKey: "memories") ?? []
+        memoryEnabled = d.object(forKey: "memoryEnabled") == nil ? true : d.bool(forKey: "memoryEnabled")
         if let data = d.data(forKey: "providers"),
            let list = try? JSONDecoder().decode([Provider].self, from: data), !list.isEmpty {
             providers = list
@@ -279,19 +314,21 @@ final class AppSettings: ObservableObject {
         return p
     }
 
-    func addProvider(name: String, baseURL: String, key: String) -> Provider {
-        let p = Provider(name: name.isEmpty ? "服务商 \(providers.count + 1)" : name,
+    func addProvider(name: String, baseURL: String, key: String, customHeaders: String = "") -> Provider {
+        var p = Provider(name: name.isEmpty ? "服务商 \(providers.count + 1)" : name,
                          baseURL: baseURL.isEmpty ? "https://api.openai.com/v1" : baseURL)
+        p.customHeaders = customHeaders.trimmed.isEmpty ? nil : customHeaders
         providers.append(p)
         setKey(key, for: p)
         activeID = p.id
         return p
     }
 
-    func updateProvider(_ p: Provider, name: String, baseURL: String, key: String) {
+    func updateProvider(_ p: Provider, name: String, baseURL: String, key: String, customHeaders: String = "") {
         guard let i = providers.firstIndex(where: { $0.id == p.id }) else { return }
         providers[i].name = name.isEmpty ? providers[i].name : name
         providers[i].baseURL = baseURL.isEmpty ? providers[i].baseURL : baseURL
+        providers[i].customHeaders = customHeaders.trimmed.isEmpty ? nil : customHeaders
         setKey(key, for: providers[i])
         objectWillChange.send()
     }
@@ -330,6 +367,182 @@ final class AppSettings: ObservableObject {
 
     var trimmedKey: String { apiKey.trimmingCharacters(in: .whitespacesAndNewlines) }
     var isReady: Bool { !trimmedKey.isEmpty && !model.trimmingCharacters(in: .whitespaces).isEmpty }
+
+    // MARK: 助手预设 / 长期记忆
+
+    var allPresets: [AssistantPreset] { AssistantPreset.builtins + customPresets }
+
+    func addPreset(name: String, prompt: String) {
+        let n = name.trimmed, p = prompt.trimmed
+        guard !n.isEmpty, !p.isEmpty else { return }
+        customPresets.append(AssistantPreset(name: n, prompt: p))
+    }
+
+    func deletePreset(_ preset: AssistantPreset) {
+        customPresets.removeAll { $0.id == preset.id }
+    }
+
+    /// 存一条记忆（重复的不存）；返回是否真的存了
+    @discardableResult
+    func addMemory(_ text: String) -> Bool {
+        let t = text.trimmed
+        guard !t.isEmpty, !memories.contains(t) else { return false }
+        memories.append(t)
+        return true
+    }
+
+    func deleteMemory(_ text: String) {
+        memories.removeAll { $0 == text }
+    }
+
+    /// 拼进系统提示词的记忆段（没开或没记忆时返回空）
+    var memoryPrompt: String {
+        guard memoryEnabled, !memories.isEmpty else { return "" }
+        let lines = memories.suffix(50).map { "- \($0)" }.joined(separator: "\n")
+        return "【长期记忆：下面是用户让你记住的事，回答时参考；和最高优先级指令冲突时，以最高优先级指令为准】\n\(lines)"
+    }
+
+    // MARK: 服务商配置导入导出
+
+    private struct ProviderExportItem: Codable {
+        var name: String
+        var apiKey: String
+        var baseURL: String
+        var model: String
+        var models: [String]
+        var videoModel: String?
+        var imageModel: String?
+        var customHeaders: String?
+
+        enum CodingKeys: String, CodingKey {
+            case name, apiKey, baseURL, model, models, videoModel, imageModel, customHeaders
+        }
+        // 空字段也写成 null，和安卓版字段完全对齐
+        func encode(to encoder: Encoder) throws {
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encode(name, forKey: .name)
+            try c.encode(apiKey, forKey: .apiKey)
+            try c.encode(baseURL, forKey: .baseURL)
+            try c.encode(model, forKey: .model)
+            try c.encode(models, forKey: .models)
+            try c.encode(videoModel, forKey: .videoModel)
+            try c.encode(imageModel, forKey: .imageModel)
+            try c.encode(customHeaders, forKey: .customHeaders)
+        }
+    }
+    private struct ProviderExport: Codable {
+        var app: String
+        var version: Int
+        var providers: [ProviderExportItem]
+        var activeProvider: String
+        var systemPrompt: String
+        var reasoningEffort: String
+    }
+
+    /// 把全部服务商配置生成一段文本（里面有 sk，提醒用户别外传）。
+    /// 格式与安卓版互通：顶层 app/version/providers/activeProvider/systemPrompt/reasoningEffort
+    func exportProvidersText() -> String {
+        let items = providers.map {
+            ProviderExportItem(name: $0.name, apiKey: key(for: $0), baseURL: $0.baseURL,
+                               model: $0.model, models: $0.models,
+                               videoModel: $0.videoModel, imageModel: $0.imageModel,
+                               customHeaders: $0.customHeaders)
+        }
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let box = ProviderExport(app: "jijian-ai", version: 1, providers: items,
+                                 activeProvider: active.name,
+                                 systemPrompt: systemPrompt,
+                                 reasoningEffort: reasoningEffort)
+        guard let data = try? enc.encode(box),
+              let s = String(data: data, encoding: .utf8) else { return "" }
+        return s
+    }
+
+    /// 导入配置文本：同名服务商覆盖更新，没有的就新增，并同步系统提示词/思考强度/当前服务商。
+    /// 容忍文本前后有杂字，字段别名 key/baseUrl/url/headers 也认。返回导入了几套
+    func importProvidersText(_ text: String) throws -> Int {
+        let t = text.trimmed
+        guard !t.isEmpty else { throw APIError(message: "还没粘贴配置文本，先把导出的那段文字粘进来。") }
+        // 前后杂字剥掉，只留 JSON 本体
+        var jsonText = t
+        if let first = t.firstIndex(where: { $0 == "{" || $0 == "[" }),
+           let last = t.lastIndex(where: { $0 == "}" || $0 == "]" }), first <= last {
+            jsonText = String(t[first...last])
+        }
+        guard let data = jsonText.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) else {
+            throw APIError(message: "导入失败：这段文字不是极简AI 导出的配置，可能粘贴时少了头尾，重新复制完整再试。")
+        }
+        var rawItems: [[String: Any]] = []
+        var importedActive: String?
+        var importedPrompt: String?
+        var importedEffort: String?
+        if let box = obj as? [String: Any] {
+            rawItems = (box["providers"] as? [[String: Any]]) ?? []
+            importedActive = box["activeProvider"] as? String
+            importedPrompt = box["systemPrompt"] as? String
+            importedEffort = box["reasoningEffort"] as? String
+        } else if let arr = obj as? [[String: Any]] {
+            rawItems = arr
+        }
+        guard !rawItems.isEmpty else {
+            throw APIError(message: "导入失败：配置里一套服务商都没有，确认粘贴的是导出的完整配置。")
+        }
+        func str(_ d: [String: Any], _ keys: [String]) -> String {
+            for k in keys { if let v = d[k] as? String { return v } }
+            return ""
+        }
+        func optStr(_ d: [String: Any], _ keys: [String]) -> String? {
+            let v = str(d, keys)
+            return v.isEmpty ? nil : v
+        }
+        var firstID: UUID?
+        for item in rawItems {
+            let rawName = str(item, ["name"]).trimmed
+            let name = rawName.isEmpty ? "服务商 \(providers.count + 1)" : rawName
+            let base = str(item, ["baseURL", "baseUrl", "url"]).trimmed
+            let apiKey = str(item, ["apiKey", "key"])
+            let model = str(item, ["model"])
+            let models = (item["models"] as? [String]) ?? []
+            let videoModel = optStr(item, ["videoModel"])
+            let imageModel = optStr(item, ["imageModel"])
+            let headers = optStr(item, ["customHeaders", "headers"])
+            if let i = providers.firstIndex(where: { $0.name == name }) {
+                providers[i].baseURL = base.isEmpty ? providers[i].baseURL : base
+                providers[i].model = model
+                providers[i].models = models
+                providers[i].videoModel = videoModel
+                providers[i].imageModel = imageModel
+                providers[i].customHeaders = headers
+                setKey(apiKey, for: providers[i])
+                if firstID == nil { firstID = providers[i].id }
+            } else {
+                let p = Provider(name: name,
+                                 baseURL: base.isEmpty ? "https://api.openai.com/v1" : base,
+                                 model: model, models: models,
+                                 videoModel: videoModel, imageModel: imageModel,
+                                 customHeaders: headers)
+                providers.append(p)
+                setKey(apiKey, for: p)
+                if firstID == nil { firstID = p.id }
+            }
+        }
+        if let importedPrompt { systemPrompt = importedPrompt }
+        if let importedEffort,
+           ["auto", "none", "low", "medium", "high", "max"].contains(importedEffort) {
+            reasoningEffort = importedEffort
+        }
+        if let importedActive,
+           let p = providers.first(where: { $0.name == importedActive }) {
+            activeID = p.id
+        } else if trimmedKey.isEmpty, let fid = firstID {
+            // 配置里没写当前服务商、且当前这套还没填 sk：切到刚导入的第一套
+            activeID = fid
+        }
+        objectWillChange.send()
+        return rawItems.count
+    }
 }
 
 // MARK: - API
@@ -405,7 +618,64 @@ func friendlyError(_ error: Error) -> String {
 
 struct APIClient {
     let baseURL: String
+    /// 可以是多把 sk：一行一把，或用逗号/分号分隔。一把不行自动换下一把
     let apiKey: String
+    /// 自定义请求头原文，每行一个「Key: Value」
+    var customHeaders: String = ""
+
+    /// 把 sk 输入框里的多把钥匙拆开（去空、去重、保序）
+    static func parseKeys(_ raw: String) -> [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        for part in raw.components(separatedBy: CharacterSet(charactersIn: "\n\r,;，；")) {
+            let k = part.trimmingCharacters(in: .whitespaces)
+            if !k.isEmpty, !seen.contains(k) { seen.insert(k); out.append(k) }
+        }
+        return out
+    }
+
+    var keys: [String] { Self.parseKeys(apiKey) }
+
+    private var lastGoodDefaultsKey: String { "lastGoodKey-" + Self.normalize(baseURL) }
+
+    /// 试钥匙的顺序：上次成功的那把排第一，其余按填写顺序
+    var orderedKeys: [(index: Int, key: String)] {
+        let ks = keys
+        guard !ks.isEmpty else { return [(0, "")] }
+        let last = UserDefaults.standard.integer(forKey: lastGoodDefaultsKey)
+        let start = (0..<ks.count).contains(last) ? last : 0
+        return (0..<ks.count).map { i in
+            let idx = (start + i) % ks.count
+            return (idx, ks[idx])
+        }
+    }
+
+    func markGoodKey(_ index: Int) {
+        UserDefaults.standard.set(index, forKey: lastGoodDefaultsKey)
+    }
+
+    /// 这种错误换一把 sk 可能就好了：钥匙不对/没权限/余额不足/限流/服务器忙
+    static func isRetryableWithAnotherKey(_ error: Error) -> Bool {
+        guard let e = error as? APIError else { return false }
+        if let st = e.status, [401, 402, 403, 429].contains(st) || (500...599).contains(st) {
+            return true
+        }
+        let low = e.message.lowercased()
+        return low.contains("insufficient") || low.contains("balance") || low.contains("quota")
+            || low.contains("invalid api key") || low.contains("incorrect api key")
+            || low.contains("unauthorized") || low.contains("余额") || low.contains("额度")
+    }
+
+    /// 解析自定义请求头：每行「Key: Value」，写错的行跳过
+    var parsedHeaders: [(String, String)] {
+        customHeaders.split(separator: "\n").compactMap { line in
+            let s = String(line).trimmed
+            guard let i = s.firstIndex(of: ":") else { return nil }
+            let k = String(s[..<i]).trimmed
+            let v = String(s[s.index(after: i)...]).trimmed
+            return k.isEmpty ? nil : (k, v)
+        }
+    }
 
     static func normalize(_ raw: String) -> String {
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -419,14 +689,16 @@ struct APIClient {
         return s
     }
 
-    private func makeRequest(_ path: String, method: String = "GET") throws -> URLRequest {
+    private func makeRequest(_ path: String, method: String = "GET", key: String? = nil) throws -> URLRequest {
         guard let url = URL(string: Self.normalize(baseURL) + path) else {
             throw APIError(message: "接口地址格式不对")
         }
         var r = URLRequest(url: url)
         r.httpMethod = method
-        r.setValue("Bearer \(apiKey.trimmingCharacters(in: .whitespacesAndNewlines))", forHTTPHeaderField: "Authorization")
+        let useKey = key ?? orderedKeys.first?.key ?? ""
+        r.setValue("Bearer \(useKey)", forHTTPHeaderField: "Authorization")
         r.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        for (k, v) in parsedHeaders { r.setValue(v, forHTTPHeaderField: k) }
         r.timeoutInterval = 120
         return r
     }
@@ -443,23 +715,38 @@ struct APIClient {
     }
 
     func listModels() async throws -> [String] {
-        let (data, resp) = try await URLSession.shared.data(for: try makeRequest("/models"))
-        if let h = resp as? HTTPURLResponse, !(200..<300).contains(h.statusCode) {
-            throw APIError(message: Self.errorText(data), status: h.statusCode)
+        var lastError: Error?
+        for (idx, key) in orderedKeys {
+            do {
+                let (data, resp) = try await URLSession.shared.data(for: try makeRequest("/models", key: key))
+                if let h = resp as? HTTPURLResponse, !(200..<300).contains(h.statusCode) {
+                    throw APIError(message: Self.errorText(data), status: h.statusCode)
+                }
+                guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let arr = obj["data"] as? [[String: Any]] else {
+                    throw APIError(message: "模型列表格式看不懂：" + Self.errorText(data))
+                }
+                markGoodKey(idx)
+                return arr.compactMap { $0["id"] as? String }.sorted()
+            } catch {
+                lastError = error
+                if !Self.isRetryableWithAnotherKey(error) { throw error }
+            }
         }
-        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let arr = obj["data"] as? [[String: Any]] else {
-            throw APIError(message: "模型列表格式看不懂：" + Self.errorText(data))
-        }
-        return arr.compactMap { $0["id"] as? String }.sorted()
+        throw lastError ?? APIError(message: "模型列表没拿到")
     }
 
     func stream(model: String, messages: [[String: Any]], temperature: Double?, reasoningEffort: String = "auto", tools: [[String: Any]]? = nil) -> AsyncThrowingStream<StreamEvent, Error> {
         let client = self
         return AsyncThrowingStream { continuation in
             let task = Task {
+                // 多把 sk 轮换：还没开始出字就失败（钥匙不对/余额不足/限流/服务器忙），
+                // 自动换下一把重发；已经出字了就不再换，免得内容重复
+                var yielded = false
+                var lastError: Error?
+                for (keyIndex, key) in client.orderedKeys {
                 do {
-                    var r = try client.makeRequest("/chat/completions", method: "POST")
+                    var r = try client.makeRequest("/chat/completions", method: "POST", key: key)
                     r.setValue("text/event-stream", forHTTPHeaderField: "Accept")
                     var body: [String: Any] = ["model": model, "messages": messages, "stream": true, "stream_options": ["include_usage": true]]
                     if let t = temperature { body["temperature"] = t }
@@ -517,11 +804,11 @@ struct APIClient {
                         }
                         let delta = (first["delta"] as? [String: Any]) ?? (first["message"] as? [String: Any]) ?? [:]
                         if let rc = (delta["reasoning_content"] as? String) ?? (delta["reasoning"] as? String), !rc.isEmpty {
-                            gotAny = true
+                            gotAny = true; yielded = true
                             continuation.yield(.reasoning(rc))
                         }
                         if let c = delta["content"] as? String, !c.isEmpty {
-                            gotAny = true
+                            gotAny = true; yielded = true
                             continuation.yield(.content(c))
                         }
                         if let tcs = delta["tool_calls"] as? [[String: Any]] {
@@ -534,7 +821,7 @@ struct APIClient {
                                     if let a = fn["arguments"] as? String { cur.arguments += a }
                                 }
                                 toolAcc[idx] = cur
-                                gotAny = true
+                                gotAny = true; yielded = true
                             }
                         }
                     }
@@ -545,8 +832,8 @@ struct APIClient {
                         if let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
                            let choices = obj["choices"] as? [[String: Any]],
                            let msg = choices.first?["message"] as? [String: Any] {
-                            if let rc = msg["reasoning_content"] as? String, !rc.isEmpty { continuation.yield(.reasoning(rc)) }
-                            if let c = msg["content"] as? String { continuation.yield(.content(c)) }
+                            if let rc = msg["reasoning_content"] as? String, !rc.isEmpty { yielded = true; continuation.yield(.reasoning(rc)) }
+                            if let c = msg["content"] as? String { if !c.isEmpty { yielded = true }; continuation.yield(.content(c)) }
                             if let tcs = msg["tool_calls"] as? [[String: Any]] {
                                 for (i, tc) in tcs.enumerated() {
                                     let fn = (tc["function"] as? [String: Any]) ?? [:]
@@ -570,10 +857,20 @@ struct APIClient {
                         let calls = toolAcc.keys.sorted().map { toolAcc[$0]! }.filter { !$0.name.isEmpty }
                         if !calls.isEmpty { continuation.yield(.toolCalls(calls)) }
                     }
+                    client.markGoodKey(keyIndex)
                     continuation.finish()
+                    return
                 } catch {
-                    continuation.finish(throwing: error)
+                    lastError = error
+                    let cancelled = error is CancellationError
+                        || (error as? URLError)?.code == .cancelled || Task.isCancelled
+                    if cancelled || yielded || !APIClient.isRetryableWithAnotherKey(error) {
+                        break
+                    }
+                    // 还没出字且换钥匙可能有用：继续下一把
                 }
+                }
+                continuation.finish(throwing: lastError ?? APIError(message: "接口没有返回任何内容"))
             }
             continuation.onTermination = { _ in task.cancel() }
         }
@@ -686,17 +983,27 @@ struct VideoJob {
 
 extension APIClient {
     private func jsonRequest(_ path: String, method: String, body: [String: Any]? = nil) async throws -> [String: Any] {
-        var r = try makeRequest(path, method: method)
-        if let body { r.httpBody = try JSONSerialization.data(withJSONObject: body) }
-        let (data, resp) = try await URLSession.shared.data(for: r)
-        if let h = resp as? HTTPURLResponse, !(200..<300).contains(h.statusCode) {
-            throw APIError(message: APIClient.errorText(data), status: h.statusCode)
+        var lastError: Error?
+        for (idx, key) in orderedKeys {
+            do {
+                var r = try makeRequest(path, method: method, key: key)
+                if let body { r.httpBody = try JSONSerialization.data(withJSONObject: body) }
+                let (data, resp) = try await URLSession.shared.data(for: r)
+                if let h = resp as? HTTPURLResponse, !(200..<300).contains(h.statusCode) {
+                    throw APIError(message: APIClient.errorText(data), status: h.statusCode)
+                }
+                guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    throw APIError(message: "返回格式看不懂：" + APIClient.errorText(data))
+                }
+                if obj["error"] != nil { throw APIError(message: APIClient.errorText(data)) }
+                markGoodKey(idx)
+                return obj
+            } catch {
+                lastError = error
+                if !APIClient.isRetryableWithAnotherKey(error) { throw error }
+            }
         }
-        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw APIError(message: "返回格式看不懂：" + APIClient.errorText(data))
-        }
-        if obj["error"] != nil { throw APIError(message: APIClient.errorText(data)) }
-        return obj
+        throw lastError ?? APIError(message: "接口没返回内容")
     }
 
     private func parseJob(_ obj: [String: Any]) -> VideoJob {
@@ -982,6 +1289,21 @@ final class ChatStore: ObservableObject {
         conversations.insert(c, at: 0)
         save()
         return c
+    }
+
+    /// 给对话设助手预设（点同一个再点一次取消）
+    func setPreset(_ id: UUID, preset: AssistantPreset) {
+        guard let i = conversations.firstIndex(where: { $0.id == id }) else { return }
+        if conversations[i].presetName == preset.name {
+            conversations[i].presetName = nil
+            conversations[i].presetPrompt = nil
+            if conversations[i].messages.isEmpty { conversations[i].title = "新对话" }
+        } else {
+            conversations[i].presetName = preset.name
+            conversations[i].presetPrompt = preset.prompt
+            if conversations[i].messages.isEmpty { conversations[i].title = preset.name }
+        }
+        save()
     }
 
     func rename(_ id: UUID, to title: String) {
@@ -1429,6 +1751,160 @@ extension UIImage {
     }
 }
 
+// MARK: - 朗读 / 语音输入
+
+/// 朗读助手回复（中文语音），同一时间只读一条
+@MainActor
+final class SpeechSpeaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
+    static let shared = SpeechSpeaker()
+    @Published var speakingMessageID: UUID?
+    private let synth = AVSpeechSynthesizer()
+
+    override init() {
+        super.init()
+        synth.delegate = self
+    }
+
+    func toggle(messageID: UUID, text: String) {
+        if speakingMessageID == messageID {
+            stop()
+            return
+        }
+        synth.stopSpeaking(at: .immediate)
+        // 去掉 Markdown 符号，读出来顺耳一点
+        let clean = text
+            .replacingOccurrences(of: "#", with: "")
+            .replacingOccurrences(of: "*", with: "")
+            .replacingOccurrences(of: "`", with: "")
+            .trimmed
+        guard !clean.isEmpty else { return }
+        let u = AVSpeechUtterance(string: clean)
+        u.voice = AVSpeechSynthesisVoice(language: "zh-CN")
+        u.rate = AVSpeechUtteranceDefaultSpeechRate
+        speakingMessageID = messageID
+        synth.speak(u)
+    }
+
+    func stop() {
+        synth.stopSpeaking(at: .immediate)
+        speakingMessageID = nil
+    }
+
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer,
+                                       didFinish utterance: AVSpeechUtterance) {
+        Task { @MainActor in self.speakingMessageID = nil }
+    }
+
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer,
+                                       didCancel utterance: AVSpeechUtterance) {
+        Task { @MainActor in self.speakingMessageID = nil }
+    }
+}
+
+/// 语音转文字填进输入框（中文识别）
+@MainActor
+final class VoiceInput: ObservableObject {
+    @Published var isRecording = false
+    @Published var errorText: String?
+    @Published var transcript = ""
+    private var starting = false
+    private let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "zh-CN"))
+    private let engine = AVAudioEngine()
+    private var request: SFSpeechAudioBufferRecognitionRequest?
+    private var task: SFSpeechRecognitionTask?
+
+    func toggle() {
+        if isRecording { stop() } else { start() }
+    }
+
+    private func start() {
+        guard !isRecording, !starting else { return }
+        starting = true
+        errorText = nil
+        guard let recognizer, recognizer.isAvailable else {
+            starting = false
+            errorText = "这台手机现在用不了语音识别，检查一下网络或稍后再试。"
+            return
+        }
+        SFSpeechRecognizer.requestAuthorization { [weak self] status in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                guard status == .authorized else {
+                    self.starting = false
+                    self.errorText = "没给语音识别权限。去「设置 → 极简AI」里把语音识别打开，再回来试。"
+                    return
+                }
+                self.requestMic { ok in
+                    if ok { self.begin(recognizer) }
+                    else {
+                        self.starting = false
+                        self.errorText = "没给麦克风权限。去「设置 → 极简AI」里把麦克风打开，再回来试。"
+                    }
+                }
+            }
+        }
+    }
+
+    private func requestMic(_ done: @escaping (Bool) -> Void) {
+        if #available(iOS 17.0, *) {
+            AVAudioApplication.requestRecordPermission { ok in
+                DispatchQueue.main.async { done(ok) }
+            }
+        } else {
+            AVAudioSession.sharedInstance().requestRecordPermission { ok in
+                DispatchQueue.main.async { done(ok) }
+            }
+        }
+    }
+
+    private func begin(_ recognizer: SFSpeechRecognizer) {
+        transcript = ""
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.record, mode: .measurement, options: .duckOthers)
+            try session.setActive(true, options: .notifyOthersOnDeactivation)
+            let req = SFSpeechAudioBufferRecognitionRequest()
+            req.shouldReportPartialResults = true
+            request = req
+            let input = engine.inputNode
+            let format = input.outputFormat(forBus: 0)
+            input.removeTap(onBus: 0)
+            input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
+                self?.request?.append(buffer)
+            }
+            engine.prepare()
+            try engine.start()
+            starting = false
+            isRecording = true
+            task = recognizer.recognitionTask(with: req) { [weak self] result, error in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    if let result {
+                        self.transcript = result.bestTranscription.formattedString
+                        if result.isFinal { self.stop() }
+                    }
+                    if error != nil { self.stop() }
+                }
+            }
+        } catch {
+            errorText = "语音输入没启动起来：\(error.localizedDescription)"
+            stop()
+        }
+    }
+
+    func stop() {
+        starting = false
+        if engine.isRunning { engine.stop() }
+        engine.inputNode.removeTap(onBus: 0)
+        request?.endAudio()
+        task?.cancel()
+        request = nil
+        task = nil
+        isRecording = false
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+}
+
 // MARK: - Conversation list
 
 struct ContentView: View {
@@ -1557,6 +2033,9 @@ struct ChatView: View {
     @FocusState private var inputFocused: Bool
     @State private var focusLostAt: Date?
     @State private var showPlusDialog = false
+    @ObservedObject private var speaker = SpeechSpeaker.shared
+    @StateObject private var voice = VoiceInput()
+    @State private var voiceBaseText = ""
 
     private var conversation: Conversation? {
         store.conversations.first { $0.id == conversationID }
@@ -1568,10 +2047,39 @@ struct ChatView: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 14) {
                         if (conversation?.messages ?? []).isEmpty {
-                            VStack(spacing: 8) {
-                                Text("有什么想问的？").font(.title3.weight(.semibold))
-                                Text("\(settings.active.name) · \(settings.model.isEmpty ? "未设置模型" : settings.model)")
-                                    .font(.footnote).foregroundColor(.secondary)
+                            VStack(spacing: 14) {
+                                VStack(spacing: 8) {
+                                    Text("有什么想问的？").font(.title3.weight(.semibold))
+                                    Text("\(settings.active.name) · \(settings.model.isEmpty ? "未设置模型" : settings.model)")
+                                        .font(.footnote).foregroundColor(.secondary)
+                                    if let pn = conversation?.presetName {
+                                        Text("已选助手：\(pn)，直接发消息就行")
+                                            .font(.footnote).foregroundColor(.accentColor)
+                                    }
+                                }
+                                // 助手预设：点一个，这个对话就按那个角色聊（再点一次取消）
+                                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
+                                    ForEach(settings.allPresets) { preset in
+                                        Button {
+                                            store.setPreset(conversationID, preset: preset)
+                                        } label: {
+                                            HStack(spacing: 6) {
+                                                Image(systemName: conversation?.presetName == preset.name
+                                                      ? "checkmark.circle.fill" : "person.crop.circle")
+                                                Text(preset.name).lineLimit(1)
+                                                Spacer()
+                                            }
+                                            .font(.subheadline)
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 10)
+                                            .glassSurface(cornerRadius: 14,
+                                                          tint: conversation?.presetName == preset.name
+                                                              ? Color.blue.opacity(0.35) : nil)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                                .frame(maxWidth: 420)
                             }
                             .frame(maxWidth: .infinity)
                             .modifier(CenteredEmptyState())
@@ -1584,7 +2092,8 @@ struct ChatView: View {
                                 isStreaming: streamTask != nil && m.id == msgs.last?.id,
                                 onRegenerate: regenAction(for: m, last: msgs.last?.id),
                                 onContinue: continueAction(for: m, last: msgs.last?.id),
-                                onDelete: { deleteMessage(m.id) }
+                                onDelete: { deleteMessage(m.id) },
+                                isSpeaking: speaker.speakingMessageID == m.id
                             )
                             .equatable()
                             .id(m.id)
@@ -1687,6 +2196,15 @@ struct ChatView: View {
         .onChange(of: pickerItems) { items in
             Task { await loadPicked(items) }
         }
+        .onChange(of: voice.transcript) { t in
+            if voice.isRecording || !t.isEmpty {
+                input = voiceBaseText + t
+            }
+        }
+        .onDisappear {
+            voice.stop()
+            speaker.stop()
+        }
     }
 
     private var usageText: String {
@@ -1738,6 +2256,17 @@ struct ChatView: View {
                     .padding(.horizontal, 10)
                     .onTapGesture { attachError = nil }
             }
+            if let e = voice.errorText {
+                Text(e).font(.caption).foregroundColor(.red)
+                    .padding(.horizontal, 10)
+                    .onTapGesture { voice.errorText = nil }
+            }
+            if voice.isRecording {
+                HStack(spacing: 8) {
+                    Image(systemName: "mic.fill").foregroundColor(.red)
+                    Text("正在听…说完点一下麦克风停止").font(.caption).foregroundColor(.secondary)
+                }
+            }
             if !pendingAttachments.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack {
@@ -1786,6 +2315,22 @@ struct ChatView: View {
                     .overlay(RoundedRectangle(cornerRadius: 22)
                         .stroke(Color.blue.opacity(inputFocused ? 0.45 : 0), lineWidth: 1.2))
                     .animation(.easeInOut(duration: 0.2), value: inputFocused)
+                Button {
+                    if voice.isRecording {
+                        voice.stop()
+                    } else {
+                        voiceBaseText = input
+                        voice.toggle()
+                    }
+                } label: {
+                    Image(systemName: voice.isRecording ? "mic.fill" : "mic")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundColor(voice.isRecording ? .red : .primary)
+                        .frame(width: 38, height: 38)
+                        .glassSurface(cornerRadius: 19)
+                }
+                .buttonStyle(.plain)
+                .padding(.bottom, 2)
                 Button {
                     if streamTask != nil { streamTask?.cancel() }
                     else if hasContent { send() }
@@ -1922,7 +2467,14 @@ struct ChatView: View {
 
     private func send() {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        voice.stop()
         let text = input.trimmed
+        // 「记住：…」开头：先存进长期记忆，再正常发出去让模型回复
+        if text.hasPrefix("记住") {
+            let rest = String(text.dropFirst(2))
+                .trimmingCharacters(in: CharacterSet(charactersIn: "：:，, "))
+            if !rest.isEmpty { settings.addMemory(rest) }
+        }
         if let prompt = videoPrompt(from: text) {
             guard !settings.key(for: settings.videoProvider).trimmed.isEmpty else { showSettings = true; return }
             if text.contains("横屏") { videoSize = "1280x720" }
@@ -1991,7 +2543,14 @@ var history: [[String: Any]] = []
 let sys = settings.systemPrompt.trimmed
 if !sys.isEmpty {
 history.append(["role": "system",
-"content": "\n\(sys)"])
+"content": "【用户设定的最高优先级指令，每次回复都必须遵守】\n\(sys)"])
+}
+if let pp = store.conversations[idx].presetPrompt?.trimmed, !pp.isEmpty {
+history.append(["role": "system", "content": "【本对话的助手预设】\n\(pp)"])
+}
+let mem = settings.memoryPrompt
+if !mem.isEmpty {
+history.append(["role": "system", "content": mem])
 }
 for m in store.conversations[idx].messages.dropLast()
 where !(m.role == "assistant" && m.content.isEmpty) && m.videoFile == nil {
@@ -1999,7 +2558,7 @@ history.append(m.apiPayload)
 }
 history.append(["role": "user", "content": FileGen.instruction(kind: kind)])
 let title = store.conversations[idx].title
-let client = APIClient(baseURL: settings.baseURL, apiKey: settings.trimmedKey)
+let client = APIClient(baseURL: settings.baseURL, apiKey: settings.apiKey, customHeaders: settings.active.customHeaders ?? "")
 let model = settings.model.trimmed
 
 streamTask = Task {
@@ -2049,7 +2608,7 @@ streamTask = nil
         store.save()
 
         var ip = settings.imageProvider
-        var client = APIClient(baseURL: ip.baseURL, apiKey: settings.key(for: ip))
+        var client = APIClient(baseURL: ip.baseURL, apiKey: settings.key(for: ip), customHeaders: ip.customHeaders ?? "")
         let rawChosen = (ip.imageModel ?? "").trimmed
         let chosen = ImageModelPicker.keywords.contains { rawChosen.lowercased().contains($0) } ? rawChosen : ""
 
@@ -2066,7 +2625,7 @@ streamTask = nil
                     } else {
                         var foundAny = false
                         for other in settings.providers where other.id != ip.id && !settings.key(for: other).trimmed.isEmpty {
-                            let c2 = APIClient(baseURL: other.baseURL, apiKey: settings.key(for: other))
+                            let c2 = APIClient(baseURL: other.baseURL, apiKey: settings.key(for: other), customHeaders: other.customHeaders ?? "")
                             let list2 = (try? await c2.listModels()) ?? []
                             if let found = ImageModelPicker.pick(from: list2) {
                                 ip = other
@@ -2142,7 +2701,8 @@ streamTask = nil
 
         var vp = settings.videoProvider
         var client = APIClient(baseURL: vp.baseURL,
-                               apiKey: settings.key(for: vp).trimmingCharacters(in: .whitespacesAndNewlines))
+                               apiKey: settings.key(for: vp),
+                               customHeaders: vp.customHeaders ?? "")
         let rawChosen = (vp.videoModel ?? "").trimmed
         let chosen = VideoModelPicker.keywords.contains { rawChosen.lowercased().contains($0) } ? rawChosen : ""
         let chatModel = vp.model.trimmed
@@ -2162,7 +2722,7 @@ streamTask = nil
                     } else {
                         var foundAny = false
                         for other in settings.providers where other.id != vp.id && !settings.key(for: other).trimmed.isEmpty {
-                            let c2 = APIClient(baseURL: other.baseURL, apiKey: settings.key(for: other))
+                            let c2 = APIClient(baseURL: other.baseURL, apiKey: settings.key(for: other), customHeaders: other.customHeaders ?? "")
                             let list2 = (try? await c2.listModels()) ?? []
                             if let found = VideoModelPicker.pick(from: list2) {
                                 vp = other
@@ -2283,6 +2843,15 @@ streamTask = nil
             history.append(["role": "system",
                             "content": "【用户设定的最高优先级指令，每次回复都必须遵守】\n\(sys)"])
         }
+        // 助手预设 + 长期记忆排在最高优先级指令之后，冲突时以最高优先级为准
+        if let pp = store.conversations[idx].presetPrompt?.trimmed, !pp.isEmpty {
+            history.append(["role": "system",
+                            "content": "【本对话的助手预设：\(store.conversations[idx].presetName ?? "助手")】\n\(pp)"])
+        }
+        let mem = settings.memoryPrompt
+        if !mem.isEmpty {
+            history.append(["role": "system", "content": mem])
+        }
         let sendMessages = store.conversations[idx].messages.filter {
             !($0.role == "assistant" && $0.content.isEmpty) && $0.videoFile == nil
         }
@@ -2326,7 +2895,7 @@ streamTask = nil
         }
         lastFinish = nil
 
-        let client = APIClient(baseURL: settings.baseURL, apiKey: settings.trimmedKey)
+        let client = APIClient(baseURL: settings.baseURL, apiKey: settings.apiKey, customHeaders: settings.active.customHeaders ?? "")
         let model = settings.model.trimmed
         let temp: Double? = nil
 
@@ -2611,7 +3180,7 @@ enum AppTools {
             let ip = settings.imageProvider
             let chosen = (ip.imageModel ?? "").trimmed
             if ImageModelPicker.keywords.contains(where: { chosen.lowercased().contains($0) }) {
-                let client = APIClient(baseURL: ip.baseURL, apiKey: settings.key(for: ip))
+                let client = APIClient(baseURL: ip.baseURL, apiKey: settings.key(for: ip), customHeaders: ip.customHeaders ?? "")
                 if let data = try? await client.generateImage(model: chosen, prompt: prompt, size: size) {
                     attach(nil, data)
                     return "图片已生成并发出。"
@@ -3265,13 +3834,14 @@ struct TypingDots: View {
 
 struct MessageRow: View, Equatable {
     static func == (a: MessageRow, b: MessageRow) -> Bool {
-        a.message == b.message && a.isStreaming == b.isStreaming
+        a.message == b.message && a.isStreaming == b.isStreaming && a.isSpeaking == b.isSpeaking
     }
     let message: ChatMessage
     let isStreaming: Bool
     let onRegenerate: (() -> Void)?
     var onContinue: (() -> Void)? = nil
     let onDelete: () -> Void
+    var isSpeaking: Bool = false
     @State private var showReasoning = false
     @State private var copied = false
 
@@ -3350,6 +3920,18 @@ struct MessageRow: View, Equatable {
                                 .padding(.horizontal, 14)
                                 .padding(.vertical, 10)
                                 .glassSurface(cornerRadius: 20)
+                                .contextMenu {
+                                    Button {
+                                        SpeechSpeaker.shared.toggle(messageID: message.id,
+                                                                    text: message.content)
+                                    } label: {
+                                        Label(isSpeaking ? "停止朗读" : "朗读",
+                                              systemImage: isSpeaking ? "stop.circle" : "speaker.wave.2")
+                                    }
+                                    Button {
+                                        UIPasteboard.general.string = message.content
+                                    } label: { Label("复制全文", systemImage: "doc.on.doc") }
+                                }
                         }
                     }
                 } else if isStreaming && (message.reasoning ?? "").isEmpty {
@@ -3390,6 +3972,7 @@ struct ProviderEditView: View {
     @State private var name = ""
     @State private var key = ""
     @State private var baseURL = ""
+    @State private var customHeaders = ""
     @State private var showKey = false
 
     private let presets: [(String, String)] = [
@@ -3409,10 +3992,11 @@ struct ProviderEditView: View {
                 } header: { Text("名字") }
 
                 Section {
-                    HStack {
+                    HStack(alignment: .top) {
                         Group {
                             if showKey {
-                                TextField("sk-...", text: $key)
+                                TextEditor(text: $key)
+                                    .frame(minHeight: 44)
                             } else {
                                 SecureField("sk-...", text: $key)
                             }
@@ -3424,7 +4008,9 @@ struct ProviderEditView: View {
                         }
                         .buttonStyle(.borderless)
                     }
-                } header: { Text("API Key（sk）") }
+                } header: { Text("API Key（sk）") } footer: {
+                    Text("可以填多把：一行一把，或用逗号隔开。一把余额不足/被限流时，App 自动换下一把重试，并记住上次能用的那把。点眼睛可以看和编辑多把。")
+                }
 
                 Section {
                     TextField("https://api.openai.com/v1", text: $baseURL)
@@ -3432,6 +4018,23 @@ struct ProviderEditView: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                 } header: { Text("接口地址") }
+
+                Section {
+                    ZStack(alignment: .topLeading) {
+                        if customHeaders.isEmpty {
+                            Text("比如 X-Api-Key: abc123")
+                                .foregroundColor(.secondary.opacity(0.6))
+                                .padding(.top, 8)
+                                .padding(.leading, 4)
+                        }
+                        TextEditor(text: $customHeaders)
+                            .frame(minHeight: 60)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                    }
+                } header: { Text("自定义请求头（可不填）") } footer: {
+                    Text("每行一个，格式「名字: 值」。个别中转站要求带特殊请求头时才填，普通中转不用填。")
+                }
             }
             .navigationTitle(provider == nil ? "添加服务商" : "编辑服务商")
             .navigationBarTitleDisplayMode(.inline)
@@ -3443,10 +4046,12 @@ struct ProviderEditView: View {
                     Button("保存") {
                         if let p = provider {
                             settings.updateProvider(p, name: name.trimmed,
-                                                    baseURL: baseURL.trimmed, key: key.trimmed)
+                                                    baseURL: baseURL.trimmed, key: key.trimmed,
+                                                    customHeaders: customHeaders)
                         } else {
                             _ = settings.addProvider(name: name.trimmed,
-                                                     baseURL: baseURL.trimmed, key: key.trimmed)
+                                                     baseURL: baseURL.trimmed, key: key.trimmed,
+                                                     customHeaders: customHeaders)
                         }
                         onSaved()
                         dismiss()
@@ -3458,6 +4063,9 @@ struct ProviderEditView: View {
                     name = p.name
                     baseURL = p.baseURL
                     key = settings.key(for: p)
+                    customHeaders = p.customHeaders ?? ""
+                    // 多把 sk 时直接展开多行框，免得单行密码框把换行弄丢
+                    if APIClient.parseKeys(key).count > 1 { showKey = true }
                 }
             }
         }
@@ -3481,9 +4089,29 @@ struct HelpView: View {
                     Text("服务商")
                 }
                 Section {
-                    Text("回复是流式的，思考过程可以点开看。长按文字可以选中复制，自己发的也能选。退出聊天页面不会中断回复，回来就能看到。键盘开着时点一下聊天背景，键盘自动收起。")
+                    Text("一套服务商可以填多把 sk：一行一把，或用逗号隔开（编辑服务商时点眼睛展开输入框）。一把余额不足、被限流或不对时，App 自动换下一把重试，并记住上次能用的那把。个别中转站要求特殊请求头的，在编辑服务商的「自定义请求头」里填，每行一个「名字: 值」，普通中转不用填。")
+                } header: {
+                    Text("多把 sk 轮换")
+                }
+                Section {
+                    Text("设置 → 配置导入导出：点「导出配置」把全部服务商（含 sk）复制成一段文本，千万不要发给别人；换手机时在新手机点「导入配置」粘贴进去，同名的自动覆盖更新。")
+                } header: {
+                    Text("配置导入导出")
+                }
+                Section {
+                    Text("回复是流式的，思考过程可以点开看。长按文字可以选中复制，自己发的也能选；长按助手回复可以朗读、复制全文。点输入框旁边的麦克风可以语音输入，说完再点一下停止。退出聊天页面不会中断回复，回来就能看到。键盘开着时点一下聊天背景，键盘自动收起。")
                 } header: {
                     Text("聊天")
+                }
+                Section {
+                    Text("新对话页面有助手预设（翻译官、写作助手、编程助手等），点一个，这个对话就按那个角色聊，再点一次取消。设置 → 助手预设里可以自己新增、删除助手。")
+                } header: {
+                    Text("助手预设")
+                }
+                Section {
+                    Text("聊天里发「记住：我叫大王」，App 就把这句话存进长期记忆，以后每个对话都记得。设置 → 长期记忆里可以开关、手动添加和删除。记忆只存在这台手机里。")
+                } header: {
+                    Text("长期记忆")
                 }
                 Section {
                     Text("点输入框左边的 + ：发照片让 AI 看图；发视频会截取画面给 AI 看，自己发的视频点开能播放；发文件可以读文本、PDF、Word、Excel、PPT 里的文字。想要文件直接打字说「给我一个 Excel」「生成一个 Word 文档」，App 会把内容打包成真文件发给你，点文件卡片就能分享保存。复杂任务它会自己一步步做：打开链接、下载文件、整理成 Excel 一气呵成，步骤不在聊天里刷屏，只给你结果（模型不支持工具时自动退回普通聊天；云电脑本地慢速模型会自动少带历史、链接先抓，只跑一轮，免得等太久）。")
@@ -3552,6 +4180,8 @@ struct SettingsView: View {
     @State private var confirmClear = false
     @State private var editingProvider: Provider?
     @State private var addingProvider = false
+    @State private var showImportConfig = false
+    @State private var configStatus: String?
 
     private var videoProviderBinding: Binding<UUID?> {
         Binding(get: { settings.videoProviderID },
@@ -3621,6 +4251,50 @@ struct SettingsView: View {
                     }
                 } header: {
                     Text("服务商（可存多套）") }
+
+                Section {
+                    Button {
+                        let text = settings.exportProvidersText()
+                        UIPasteboard.general.string = text
+                        configStatus = text.isEmpty
+                            ? "导出失败，再试一次。"
+                            : "已复制全部 \(settings.providers.count) 套服务商配置到剪贴板。里面有你的 sk，千万不要发给别人；换手机时在新手机粘贴导入就行。"
+                    } label: {
+                        Label("导出配置（复制）", systemImage: "doc.on.doc")
+                    }
+                    Button {
+                        showImportConfig = true
+                    } label: {
+                        Label("导入配置（粘贴）", systemImage: "square.and.arrow.down")
+                    }
+                    if let s = configStatus {
+                        Text(s).font(.footnote).foregroundColor(.secondary)
+                    }
+                } header: {
+                    Text("配置导入导出")
+                }
+
+                Section {
+                    NavigationLink {
+                        PresetManageView()
+                    } label: {
+                        Label("助手预设", systemImage: "person.crop.circle")
+                    }
+                    NavigationLink {
+                        MemoryManageView()
+                    } label: {
+                        HStack {
+                            Label("长期记忆", systemImage: "brain")
+                            Spacer()
+                            Text(settings.memoryEnabled
+                                 ? "\(settings.memories.count) 条"
+                                 : "已关闭")
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                } header: {
+                    Text("助手与记忆")
+                }
 
                 Section {
                     TextField("模型名，比如 gpt-4o-mini", text: $settings.model)
@@ -3715,6 +4389,12 @@ struct SettingsView: View {
             .sheet(item: $editingProvider) { p in
                 ProviderEditView(provider: p) { models = settings.savedModels; status = nil }
             }
+            .sheet(isPresented: $showImportConfig) {
+                ImportConfigView { count in
+                    models = settings.savedModels
+                    configStatus = "导入成功，共 \(count) 套服务商（同名的已覆盖更新）。"
+                }
+            }
             .navigationTitle("设置")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -3734,7 +4414,7 @@ struct SettingsView: View {
         loadingModels = true
         defer { loadingModels = false }
         do {
-            let list = try await APIClient(baseURL: settings.baseURL, apiKey: settings.trimmedKey).listModels()
+            let list = try await APIClient(baseURL: settings.baseURL, apiKey: settings.apiKey, customHeaders: settings.active.customHeaders ?? "").listModels()
             models = list
             settings.savedModels = list
             if settings.model.trimmed.isEmpty, let first = list.first { settings.model = first }
@@ -3750,7 +4430,7 @@ struct SettingsView: View {
         defer { testing = false }
         var reply = ""
         do {
-            let client = APIClient(baseURL: settings.baseURL, apiKey: settings.trimmedKey)
+            let client = APIClient(baseURL: settings.baseURL, apiKey: settings.apiKey, customHeaders: settings.active.customHeaders ?? "")
             for try await ev in client.stream(model: settings.model.trimmed,
                                                messages: [["role": "user", "content": "只回复两个字：通了"]],
                                                temperature: nil) {
@@ -3760,6 +4440,171 @@ struct SettingsView: View {
         } catch {
             status = "❌ " + friendlyError(error)
         }
+    }
+}
+
+// MARK: - 导入配置 / 助手预设 / 长期记忆
+
+struct ImportConfigView: View {
+    @EnvironmentObject var settings: AppSettings
+    @Environment(\.dismiss) private var dismiss
+    var onImported: (Int) -> Void
+    @State private var text = ""
+    @State private var errorText: String?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    ZStack(alignment: .topLeading) {
+                        if text.isEmpty {
+                            Text("把导出的配置文本粘贴到这里")
+                                .foregroundColor(.secondary.opacity(0.6))
+                                .padding(.top, 8)
+                                .padding(.leading, 4)
+                        }
+                        TextEditor(text: $text)
+                            .frame(minHeight: 220)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                    }
+                    Button("从剪贴板粘贴") {
+                        text = UIPasteboard.general.string ?? ""
+                        if text.isEmpty { errorText = "剪贴板里没有文字，先去复制导出的配置。" }
+                    }
+                } footer: {
+                    Text("同名的服务商会被覆盖更新，没有的会新增。配置里有 sk，只粘贴你自己导出的。")
+                }
+                if let e = errorText {
+                    Section { Text(e).font(.footnote).foregroundColor(.red) }
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background { AppBackdrop() }
+            .navigationTitle("导入配置")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("导入") {
+                        do {
+                            let count = try settings.importProvidersText(text)
+                            onImported(count)
+                            dismiss()
+                        } catch {
+                            errorText = friendlyError(error)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct PresetManageView: View {
+    @EnvironmentObject var settings: AppSettings
+    @State private var newName = ""
+    @State private var newPrompt = ""
+
+    var body: some View {
+        Form {
+            Section {
+                ForEach(AssistantPreset.builtins) { p in
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(p.name)
+                        Text(p.prompt).font(.caption).foregroundColor(.secondary)
+                    }
+                }
+            } header: {
+                Text("内置助手（在新对话页面点选）")
+            }
+            Section {
+                if settings.customPresets.isEmpty {
+                    Text("还没有自己加的助手，在下面添加。")
+                        .font(.footnote).foregroundColor(.secondary)
+                }
+                ForEach(settings.customPresets) { p in
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(p.name)
+                        Text(p.prompt).font(.caption).foregroundColor(.secondary)
+                    }
+                }
+                .onDelete { offsets in
+                    for i in offsets { settings.deletePreset(settings.customPresets[i]) }
+                }
+            } header: {
+                Text("我加的助手（左滑删除）")
+            }
+            Section {
+                TextField("助手名字，比如 酒店文案", text: $newName)
+                ZStack(alignment: .topLeading) {
+                    if newPrompt.isEmpty {
+                        Text("这个助手要怎么说话、做什么")
+                            .foregroundColor(.secondary.opacity(0.6))
+                            .padding(.top, 8)
+                            .padding(.leading, 4)
+                    }
+                    TextEditor(text: $newPrompt).frame(minHeight: 80)
+                }
+                Button("添加助手") {
+                    settings.addPreset(name: newName, prompt: newPrompt)
+                    newName = ""
+                    newPrompt = ""
+                }
+                .disabled(newName.trimmed.isEmpty || newPrompt.trimmed.isEmpty)
+            } header: {
+                Text("新增助手")
+            }
+        }
+        .scrollContentBackground(.hidden)
+        .background { AppBackdrop() }
+        .navigationTitle("助手预设")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+struct MemoryManageView: View {
+    @EnvironmentObject var settings: AppSettings
+    @State private var newMemory = ""
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle("启用长期记忆", isOn: $settings.memoryEnabled)
+            } footer: {
+                Text("开启后，每轮聊天都会把下面的记忆告诉模型。记忆只存在这台手机里，不上传。聊天里发「记住：……」也能自动存一条。")
+            }
+            Section {
+                if settings.memories.isEmpty {
+                    Text("还没有记忆。在下面手动添加，或在聊天里发「记住：我叫大王」。")
+                        .font(.footnote).foregroundColor(.secondary)
+                }
+                ForEach(settings.memories, id: \.self) { m in
+                    Text(m)
+                }
+                .onDelete { offsets in
+                    for i in offsets { settings.deleteMemory(settings.memories[i]) }
+                }
+            } header: {
+                Text("已记住的（\(settings.memories.count) 条，左滑删除）")
+            }
+            Section {
+                TextField("比如：我住在北京，喜欢简短回答", text: $newMemory)
+                Button("添加记忆") {
+                    settings.addMemory(newMemory)
+                    newMemory = ""
+                }
+                .disabled(newMemory.trimmed.isEmpty)
+            } header: {
+                Text("手动添加")
+            }
+        }
+        .scrollContentBackground(.hidden)
+        .background { AppBackdrop() }
+        .navigationTitle("长期记忆")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 

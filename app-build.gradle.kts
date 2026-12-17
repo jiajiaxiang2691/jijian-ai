@@ -12,8 +12,8 @@ android {
         applicationId = "com.jiajiaxiang.skchat"
         minSdk = 26
         targetSdk = 35
-        versionCode = 81
-        versionName = "1.6.57"
+        versionCode = 82
+        versionName = "1.7.0"
     }
 
     signingConfigs {

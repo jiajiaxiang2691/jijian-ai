@@ -3,17 +3,24 @@ package com.jiajiaxiang.skchat
 // 极简AI 安卓版：与 iOS 版功能对齐，版本号同步。
 // sk 保存在 SharedPreferences（本机私有目录），对话保存在 filesDir/conversations.json。
 
+import android.Manifest
 import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Bundle
 import android.provider.OpenableColumns
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import android.util.Base64
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -90,6 +97,7 @@ import java.util.zip.ZipInputStream
 import java.util.zip.InflaterInputStream
 import java.io.ByteArrayInputStream
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Switch
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -100,6 +108,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -133,6 +142,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -153,6 +163,7 @@ import java.net.SocketTimeoutException
 import java.net.URL
 import java.net.URLEncoder
 import java.net.UnknownHostException
+import java.util.Locale
 import java.util.UUID
 import javax.net.ssl.SSLException
 import kotlin.math.max
@@ -217,7 +228,9 @@ data class Conversation(
 val id: String = UUID.randomUUID().toString(),
 var title: String = "新对话",
 val messages: MutableList<ChatMessage> = mutableListOf(),
-var updated: Long = System.currentTimeMillis()
+var updated: Long = System.currentTimeMillis(),
+var presetName: String? = null,
+var presetPrompt: String? = null
 )
 
 data class Provider(
@@ -227,7 +240,25 @@ var baseURL: String,
 var model: String = "",
 var models: List<String> = emptyList(),
 var videoModel: String? = null,
-var imageModel: String? = null
+var imageModel: String? = null,
+var customHeaders: String = ""
+)
+
+// 助手预设：内置 6 个 + 用户自建（本地持久化）
+data class AssistantPreset(
+val id: String = UUID.randomUUID().toString(),
+val name: String,
+val prompt: String,
+val builtin: Boolean = false
+)
+
+val BUILTIN_ASSISTANTS = listOf(
+AssistantPreset("builtin-translator", "翻译官", "你是一名专业翻译。用户发中文就译成自然地道的英文，发英文就译成自然地道的中文；只给译文，专有名词保留原文，拿不准的地方在译文后用括号简短说明。", true),
+AssistantPreset("builtin-writer", "写作助手", "你是一名写作助手。帮用户把想法写成通顺、有条理的文字，先给成稿，语气自然不堆辞藻；用户没说清体裁时默认写成简洁的短文。", true),
+AssistantPreset("builtin-coder", "编程助手", "你是一名资深程序员。回答编程问题先给能直接用的代码，再用大白话讲清关键点和容易踩的坑；代码要完整可运行，不要只给片段。", true),
+AssistantPreset("builtin-copywriter", "文案策划", "你是一名文案策划。帮用户写吸引人的文案和标题，一次给 3 个不同风格的版本供挑选，简短有力、不夸大不虚假宣传。", true),
+AssistantPreset("builtin-teacher", "学习导师", "你是一名耐心的学习导师。讲知识先用大白话和生活例子讲懂，再给要点总结；一次只讲一个点，讲完可以出一个小问题检验用户懂没懂。", true),
+AssistantPreset("builtin-life", "生活助手", "你是一名贴心的生活助手。回答日常问题给具体可执行的建议，步骤说清、花费和时间尽量估准，不说空话。", true)
 )
 
 val PRESETS = listOf(
@@ -254,10 +285,27 @@ var videoProviderID by mutableStateOf<String?>(null)
 var imageProviderID by mutableStateOf<String?>(null)
 var systemPrompt by mutableStateOf("")
 var reasoningEffort by mutableStateOf("auto")
+var customPresets by mutableStateOf<List<AssistantPreset>>(emptyList())
+var memories by mutableStateOf<List<String>>(emptyList())
+var memoryEnabled by mutableStateOf(false)
 
 init {
 systemPrompt = prefs.getString("systemPrompt", "")?: ""
 reasoningEffort = prefs.getString("reasoningEffort", "auto")?: "auto"
+memoryEnabled = prefs.getBoolean("memoryEnabled", false)
+memories = try {
+val arr = JSONArray(prefs.getString("memories", "[]")?: "[]")
+(0 until arr.length()).map { arr.optString(it)}.filter { it.isNotEmpty()}
+} catch (e: Exception) { emptyList()}
+customPresets = try {
+val arr = JSONArray(prefs.getString("customPresets", "[]")?: "[]")
+(0 until arr.length()).mapNotNull { i ->
+val o = arr.optJSONObject(i)?: return@mapNotNull null
+val n = o.optString("name"); val pr = o.optString("prompt")
+if (n.isEmpty() || pr.isEmpty()) null
+else AssistantPreset(o.optString("id", UUID.randomUUID().toString()), n, pr, false)
+}
+} catch (e: Exception) { emptyList()}
 videoProviderID = prefs.getString("videoProvider", null)
 imageProviderID = prefs.getString("imageProvider", null)
 activeID = prefs.getString("activeProvider", null)
@@ -292,6 +340,166 @@ prefs.edit().putString("key-${p.id}", v).apply()
 val trimmedKey: String get() = keyFor(active).trimmed()
 val isReady: Boolean get() = trimmedKey.isNotEmpty() && active.model.trimmed().isNotEmpty()
 
+// 多把 sk：一行一把或逗号分隔，存储仍是原来那串字符串，兼容旧数据
+fun keysFor(p: Provider): List<String> = APIClient.parseKeys(keyFor(p))
+
+fun orderedKeys(p: Provider): List<String> {
+val keys = keysFor(p)
+val good = prefs.getString("goodkey-${p.id}", "")?: ""
+return if (good.isNotEmpty() && keys.contains(good)) listOf(good) + keys.filter { it!= good}
+else keys
+}
+
+fun clientFor(p: Provider): APIClient = APIClient(
+p.baseURL,
+orderedKeys(p).joinToString("\n"),
+p.customHeaders
+) { good -> prefs.edit().putString("goodkey-${p.id}", good).apply()}
+
+// 助手预设
+val allPresets: List<AssistantPreset> get() = BUILTIN_ASSISTANTS + customPresets
+
+fun addPreset(name: String, prompt: String) {
+val n = name.trimmed(); val pr = prompt.trimmed()
+if (n.isEmpty() || pr.isEmpty()) return
+customPresets = customPresets + AssistantPreset(name = n, prompt = pr)
+persistCustomPresets()
+}
+
+fun deletePreset(id: String) {
+customPresets = customPresets.filter { it.id!= id}
+persistCustomPresets()
+}
+
+private fun persistCustomPresets() {
+val arr = JSONArray()
+for (pr in customPresets) arr.put(JSONObject().put("id", pr.id).put("name", pr.name).put("prompt", pr.prompt))
+prefs.edit().putString("customPresets", arr.toString()).apply()
+}
+
+// 长期记忆
+fun setMemoryEnabled(v: Boolean) {
+memoryEnabled = v
+prefs.edit().putBoolean("memoryEnabled", v).apply()
+}
+
+fun addMemory(text: String): Boolean {
+val t = text.trimmed()
+if (t.isEmpty() || memories.contains(t)) return false
+memories = memories + t
+prefs.edit().putString("memories", JSONArray(memories).toString()).apply()
+return true
+}
+
+fun deleteMemory(text: String) {
+memories = memories.filter { it!= text}
+prefs.edit().putString("memories", JSONArray(memories).toString()).apply()
+}
+
+// 全局系统提示词最高优先级，助手预设和长期记忆叠加在下面
+fun combinedSystemPrompt(conv: Conversation?): String {
+val parts = mutableListOf<String>()
+val sys = systemPrompt.trimmed()
+if (sys.isNotEmpty()) parts.add(sys)
+val preset = conv?.presetPrompt?.trimmed()?: ""
+if (preset.isNotEmpty()) {
+val presetName = conv?.presetName ?: "助手"
+parts.add("[助手预设：" + presetName + "]\n" + preset)
+}
+if (memoryEnabled && memories.isNotEmpty()) {
+parts.add("[长期记忆] 以下是用户让你长期记住的事，回答时自然用上，不要主动复述这份清单：\n" +
+memories.joinToString("\n") { "- $it"})
+}
+return parts.joinToString("\n\n")
+}
+
+// 配置导出：JSON，和苹果版互通（字段名直白英文键）
+fun exportConfig(): String {
+val arr = JSONArray()
+for (p in providers) {
+arr.put(
+JSONObject().put("name", p.name).put("apiKey", keyFor(p))
+.put("baseURL", p.baseURL).put("model", p.model)
+.put("models", JSONArray(p.models))
+.put("videoModel", p.videoModel?: JSONObject.NULL)
+.put("imageModel", p.imageModel?: JSONObject.NULL)
+.put("customHeaders", p.customHeaders)
+)
+}
+return JSONObject()
+.put("app", "jijian-ai").put("version", 1)
+.put("providers", arr)
+.put("activeProvider", active.name)
+.put("systemPrompt", systemPrompt)
+.put("reasoningEffort", reasoningEffort)
+.toString(2)
+}
+
+// 配置导入：同名服务商覆盖，其余新增；格式不对抛人话错误
+fun importConfig(text: String): String {
+val start = text.indexOf('{')
+val end = text.lastIndexOf('}')
+if (start < 0 || end <= start) throw IllegalArgumentException("这段文本里没有配置，检查一下复制全了没有。")
+val obj = try {
+JSONObject(text.substring(start, end + 1))
+} catch (e: Exception) {
+throw IllegalArgumentException("配置格式不对，读不出来。确认复制的是导出配置那整段文本。")
+}
+val arr = obj.optJSONArray("providers")
+?: throw IllegalArgumentException("配置里没有服务商，读不出来。")
+var added = 0
+var updated = 0
+var list = providers
+for (i in 0 until arr.length()) {
+val o = arr.optJSONObject(i)?: continue
+val name = o.optString("name").trimmed().ifEmpty { "服务商 ${list.size + 1}"}
+val baseURL = o.optString("baseURL").trimmed()
+.ifEmpty { o.optString("baseUrl").trimmed()}
+.ifEmpty { o.optString("url").trimmed()}
+.ifEmpty { "https://api.openai.com/v1"}
+val apiKey = o.optString("apiKey").ifEmpty { o.optString("key")}
+val modelsArr = o.optJSONArray("models")
+val models = if (modelsArr == null) emptyList()
+else (0 until modelsArr.length()).map { modelsArr.optString(it)}.filter { it.isNotEmpty()}
+val existing = list.firstOrNull { it.name == name}
+if (existing!= null) {
+list = list.map {
+if (it.id == existing.id) it.copy(
+baseURL = baseURL,
+model = o.optString("model").trimmed().ifEmpty { it.model},
+models = if (models.isNotEmpty()) models else it.models,
+videoModel = if (o.isNull("videoModel")) it.videoModel else o.optString("videoModel").ifEmpty { null},
+imageModel = if (o.isNull("imageModel")) it.imageModel else o.optString("imageModel").ifEmpty { null},
+customHeaders = o.optString("customHeaders").ifEmpty { o.optString("headers")}
+) else it
+}
+if (apiKey.isNotEmpty()) setKey(apiKey, existing)
+updated++
+} else {
+val p = Provider(
+name = name, baseURL = baseURL,
+model = o.optString("model").trimmed(), models = models,
+videoModel = if (o.isNull("videoModel")) null else o.optString("videoModel").ifEmpty { null},
+imageModel = if (o.isNull("imageModel")) null else o.optString("imageModel").ifEmpty { null},
+customHeaders = o.optString("customHeaders").ifEmpty { o.optString("headers")}
+)
+list = list + p
+if (apiKey.isNotEmpty()) setKey(apiKey, p)
+added++
+}
+}
+if (added + updated == 0) throw IllegalArgumentException("配置里没有能用的服务商。")
+providers = list
+persistProviders()
+obj.optString("activeProvider").trimmed().takeIf { it.isNotEmpty()}?.let { an ->
+providers.firstOrNull { it.name == an}?.let { setActive(it.id)}
+}
+if (obj.has("systemPrompt")) updateSystemPrompt(obj.optString("systemPrompt"))
+val effort = obj.optString("reasoningEffort")
+if (effort in listOf("auto", "none", "low", "medium", "high", "max")) updateReasoningEffort(effort)
+return "导入好了：新增 $added 套，更新 $updated 套服务商。"
+}
+
 fun setActive(id: String) {
 activeID = id
 prefs.edit().putString("activeProvider", id).apply()
@@ -325,6 +533,7 @@ JSONObject().put("id", p.id).put("name", p.name).put("baseURL", p.baseURL)
 .put("model", p.model).put("models", JSONArray(p.models))
 .put("videoModel", p.videoModel?: JSONObject.NULL)
 .put("imageModel", p.imageModel?: JSONObject.NULL)
+.put("customHeaders", p.customHeaders)
 )
 }
 prefs.edit().putString("providers", arr.toString()).apply()
@@ -343,17 +552,19 @@ model = o.optString("model", ""),
 models = if (modelsArr == null) emptyList()
 else (0 until modelsArr.length()).map { modelsArr.optString(it)},
 videoModel = if (o.isNull("videoModel")) null else o.optString("videoModel").ifEmpty { null},
-imageModel = if (o.isNull("imageModel")) null else o.optString("imageModel").ifEmpty { null}
+imageModel = if (o.isNull("imageModel")) null else o.optString("imageModel").ifEmpty { null},
+customHeaders = o.optString("customHeaders", "")
 )
 }
 } catch (e: Exception) {
 emptyList()
 }
 
-fun addProvider(name: String, baseURL: String, key: String): Provider {
+fun addProvider(name: String, baseURL: String, key: String, headers: String = ""): Provider {
 val p = Provider(
 name = name.ifEmpty { "服务商 ${providers.size + 1}"},
-baseURL = baseURL.ifEmpty { "https://api.openai.com/v1"}
+baseURL = baseURL.ifEmpty { "https://api.openai.com/v1"},
+customHeaders = headers
 )
 providers = providers + p
 setKey(key, p)
@@ -362,11 +573,12 @@ setActive(p.id)
 return p
 }
 
-fun updateProvider(p: Provider, name: String, baseURL: String, key: String) {
+fun updateProvider(p: Provider, name: String, baseURL: String, key: String, headers: String = "") {
 providers = providers.map {
 if (it.id == p.id) it.copy(
 name = name.ifEmpty { it.name},
-baseURL = baseURL.ifEmpty { it.baseURL}
+baseURL = baseURL.ifEmpty { it.baseURL},
+customHeaders = headers
 ) else it
 }
 providers.firstOrNull { it.id == p.id}?.let { setKey(key, it)}
@@ -399,9 +611,23 @@ persistProviders()
 }
 
 // 对话
-fun newConversation(): Conversation {
-conversations.firstOrNull()?.let { if (it.messages.isEmpty()) return it}
-val c = Conversation()
+fun newConversation(preset: AssistantPreset? = null): Conversation {
+conversations.firstOrNull()?.let {
+if (it.messages.isEmpty()) {
+if (preset!= null) {
+it.presetName = preset.name
+it.presetPrompt = preset.prompt
+it.title = preset.name
+touchConversations()
+}
+return it
+}
+}
+val c = Conversation(
+title = preset?.name?: "新对话",
+presetName = preset?.name,
+presetPrompt = preset?.prompt
+)
 conversations = listOf(c) + conversations
 saveConversations()
 return c
@@ -443,7 +669,9 @@ id = o.optString("id", UUID.randomUUID().toString()),
 title = o.optString("title", "新对话"),
 messages = (0 until msgs.length()).map { j -> parseMessage(msgs.getJSONObject(j))}
 .toMutableList(),
-updated = o.optLong("updated", System.currentTimeMillis())
+updated = o.optLong("updated", System.currentTimeMillis()),
+presetName = if (o.isNull("presetName")) null else o.optString("presetName").ifEmpty { null},
+presetPrompt = if (o.isNull("presetPrompt")) null else o.optString("presetPrompt").ifEmpty { null}
 )
 }
 }
@@ -510,6 +738,8 @@ msgs.put(mo)
 arr.put(
 JSONObject().put("id", c.id).put("title", c.title)
 .put("updated", c.updated).put("messages", msgs)
+.put("presetName", c.presetName?: JSONObject.NULL)
+.put("presetPrompt", c.presetPrompt?: JSONObject.NULL)
 )
 }
 val tmp = File(ctx.filesDir, "conversations.json.tmp")
@@ -579,9 +809,16 @@ sealed class StreamEvent {
     data class ToolCalls(val calls: List<ToolCall>) : StreamEvent()
 }
 
-class APIClient(val baseURL: String, val apiKey: String) {
+class APIClient(val baseURL: String, val apiKey: String, val customHeaders: String = "", val onKeySuccess: ((String) -> Unit)? = null) {
 
     companion object {
+        // 多把 sk：一行一把，或逗号/分号分隔；旧数据只有一把时就是它自己
+        fun parseKeys(raw: String): List<String> =
+            raw.split('\n', ',', '，', ';', '；')
+                .map { it.trimmed() }
+                .filter { it.isNotEmpty() }
+                .distinct()
+
         fun normalize(raw: String): String {
             var s = raw.trimmed()
             while (s.endsWith("/")) s = s.dropLast(1)
@@ -615,7 +852,30 @@ class APIClient(val baseURL: String, val apiKey: String) {
         }
     }
 
-    private fun open(path: String, method: String): HttpURLConnection {
+    private val keys: List<String> = parseKeys(apiKey).ifEmpty { listOf("") }
+    // 本次运行里成功过的钥匙排最前（生视频建任务和查进度要用同一把）
+    @Volatile private var preferredKey: String? = null
+    private fun effectiveKeys(): List<String> {
+        val pk = preferredKey
+        return if (pk != null && keys.contains(pk)) listOf(pk) + keys.filter { it != pk } else keys
+    }
+    private fun markSuccess(key: String) {
+        if (key.isNotEmpty()) {
+            preferredKey = key
+            onKeySuccess?.invoke(key)
+        }
+    }
+
+    // 换一把 sk 还可能成的错误：钥匙不对/没权限/余额不足/太频繁/服务器忙
+    private fun retryable(e: Throwable): Boolean {
+        if (e !is APIError) return false
+        if (e.status in listOf(401, 402, 403, 429) || (e.status ?: 0) in 500..599) return true
+        val m = e.msg.lowercase()
+        return listOf("insufficient", "balance", "quota", "invalid api key",
+            "incorrect api key", "unauthorized", "余额", "额度").any { m.contains(it) }
+    }
+
+    private fun open(path: String, method: String, key: String = preferredKey ?: keys.firstOrNull() ?: ""): HttpURLConnection {
         val url = try {
             URL(normalize(baseURL) + path)
         } catch (e: Exception) {
@@ -623,8 +883,18 @@ class APIClient(val baseURL: String, val apiKey: String) {
         }
         val conn = url.openConnection() as HttpURLConnection
         conn.requestMethod = method
-        conn.setRequestProperty("Authorization", "Bearer ${apiKey.trimmed()}")
+        conn.setRequestProperty("Authorization", "Bearer ${key.trimmed()}")
         conn.setRequestProperty("Content-Type", "application/json")
+        // 自定义请求头：每行「名字: 值」，Authorization 和 Content-Type 不让覆盖，免得把轮换弄坏
+        for (line in customHeaders.lines()) {
+            val idx = line.indexOf(':')
+            if (idx <= 0) continue
+            val name = line.substring(0, idx).trimmed()
+            val value = line.substring(idx + 1).trimmed()
+            if (name.isEmpty() || value.isEmpty()) continue
+            if (name.equals("Authorization", true) || name.equals("Content-Type", true)) continue
+            conn.setRequestProperty(name, value)
+        }
         conn.connectTimeout = 30_000
         conn.readTimeout = 120_000
         if (method == "POST") conn.doOutput = true
@@ -636,8 +906,25 @@ class APIClient(val baseURL: String, val apiKey: String) {
         return stream?.readBytes() ?: ByteArray(0)
     }
 
-    suspend fun listModels(): List<String> = withContext(Dispatchers.IO) {
-        val conn = open("/models", "GET")
+    suspend fun listModels(): List<String> {
+        var last: Exception? = null
+        for ((i, key) in effectiveKeys().withIndex()) {
+            try {
+                val r = listModelsOnce(key)
+                markSuccess(key)
+                return r
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                last = e
+                if (!retryable(e) || i == keys.size - 1) throw e
+            }
+        }
+        throw last ?: APIError("获取模型列表失败")
+    }
+
+    private suspend fun listModelsOnce(key: String): List<String> = withContext(Dispatchers.IO) {
+        val conn = open("/models", "GET", key)
         try {
             val data = readAll(conn)
             if (conn.responseCode !in 200..299) throw APIError(errorText(data), conn.responseCode)
@@ -651,8 +938,39 @@ class APIClient(val baseURL: String, val apiKey: String) {
         }
     }
 
-    /** 流式聊天；onEvent 在 IO 线程回调，调用方自己切回主线程刷界面 */
+    /** 流式聊天；onEvent 在 IO 线程回调，调用方自己切回主线程刷界面。
+        多把 sk 时按顺序试，还没开始出字就失败（钥匙/余额/限流/服务器忙）自动换下一把。 */
     suspend fun stream(
+        model: String,
+        messages: JSONArray,
+        reasoningEffort: String = "auto",
+        tools: JSONArray? = null,
+        onEvent: (StreamEvent) -> Unit
+    ) {
+        var last: Exception? = null
+        for ((i, key) in effectiveKeys().withIndex()) {
+            var emitted = false
+            try {
+                streamOnce(key, model, messages, reasoningEffort, tools) { ev ->
+                    if (ev is StreamEvent.Content || ev is StreamEvent.Reasoning || ev is StreamEvent.ToolCalls) {
+                        emitted = true
+                    }
+                    onEvent(ev)
+                }
+                markSuccess(key)
+                return
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                last = e
+                if (emitted || !retryable(e) || i == keys.size - 1) throw e
+            }
+        }
+        throw last ?: APIError("请求失败")
+    }
+
+    private suspend fun streamOnce(
+        key: String,
         model: String,
         messages: JSONArray,
         reasoningEffort: String = "auto",
@@ -684,7 +1002,7 @@ class APIClient(val baseURL: String, val apiKey: String) {
                 body.put("thinking", JSONObject().put("type", "enabled").put("budget_tokens", 32768))
             }
         }
-        val conn = open("/chat/completions", "POST")
+        val conn = open("/chat/completions", "POST", key)
         conn.setRequestProperty("Accept", "text/event-stream")
         try {
             conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
@@ -789,9 +1107,26 @@ class APIClient(val baseURL: String, val apiKey: String) {
     }
 
     // 生视频
-    private suspend fun jsonRequest(path: String, method: String, body: JSONObject? = null): JSONObject =
+    private suspend fun jsonRequest(path: String, method: String, body: JSONObject? = null): JSONObject {
+        var last: Exception? = null
+        for ((i, key) in effectiveKeys().withIndex()) {
+            try {
+                val r = jsonRequestOnce(key, path, method, body)
+                markSuccess(key)
+                return r
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                last = e
+                if (!retryable(e) || i == keys.size - 1) throw e
+            }
+        }
+        throw last ?: APIError("请求失败")
+    }
+
+    private suspend fun jsonRequestOnce(key: String, path: String, method: String, body: JSONObject? = null): JSONObject =
         withContext(Dispatchers.IO) {
-            val conn = open(path, method)
+            val conn = open(path, method, key)
             try {
                 if (body != null) {
                     conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
@@ -1276,7 +1611,7 @@ object AppTools {
                 var data: ByteArray? = null
                 if (ImageModelPicker.keywords.any { chosen.lowercase().contains(it) }) {
                     data = try {
-                        APIClient(ip.baseURL, store.keyFor(ip).trimmed()).generateImage(chosen, prompt, size)
+                        store.clientFor(ip).generateImage(chosen, prompt, size)
                     } catch (e: Exception) { null }
                 }
                 if (data == null) data = withContext(Dispatchers.IO) { FreeImage.fetch(prompt, size) }
@@ -2179,6 +2514,8 @@ fun ConversationListScreen(store: Store, onOpen: (String) -> Unit, onSettings: (
             "极简AI", fontSize = 34.sp, fontWeight = FontWeight.Bold,
             modifier = Modifier.padding(start = 16.dp, top = 2.dp, bottom = 8.dp)
         )
+        PresetChips(store) { preset -> onOpen(store.newConversation(preset).id) }
+        Spacer(Modifier.height(6.dp))
         if (store.conversations.isEmpty()) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -2280,10 +2617,129 @@ fun ConversationListScreen(store: Store, onOpen: (String) -> Unit, onSettings: (
     }
 }
 
+// 朗读：长按 AI 回复读出来，再点一次停下
+object Speaker {
+    private var tts: TextToSpeech? = null
+    private var ready = false
+    private var pending: Pair<String, String>? = null
+    var speakingID by mutableStateOf<String?>(null)
+
+    fun toggle(ctx: Context, id: String, text: String) {
+        if (speakingID == id) {
+            tts?.stop()
+            speakingID = null
+            return
+        }
+        val clean = text.replace(Regex("[#*`>_~]"), "").trimmed()
+        if (clean.isEmpty()) return
+        speakingID = id
+        val engine = tts
+        if (engine == null) {
+            pending = id to clean
+            val created = TextToSpeech(ctx.applicationContext) { status ->
+                ready = status == TextToSpeech.SUCCESS
+                if (ready) {
+                    tts?.language = Locale.CHINA
+                    pending?.let { speakNow(it.first, it.second) }
+                    pending = null
+                } else {
+                    speakingID = null
+                    Toast.makeText(ctx, "这台手机的朗读引擎用不了", Toast.LENGTH_SHORT).show()
+                }
+            }
+            created.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                override fun onStart(utteranceId: String?) {}
+                override fun onDone(utteranceId: String?) {
+                    if (speakingID == utteranceId) speakingID = null
+                }
+                override fun onError(utteranceId: String?) {
+                    if (speakingID == utteranceId) speakingID = null
+                }
+            })
+            tts = created
+        } else if (ready) {
+            speakNow(id, clean)
+        } else {
+            pending = id to clean
+        }
+    }
+
+    private fun speakNow(id: String, text: String) {
+        tts?.language = Locale.CHINA
+        tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, id)
+    }
+}
+
+@Composable
+fun AddPresetDialog(store: Store, onDismiss: () -> Unit) {
+    var name by remember { mutableStateOf("") }
+    var prompt by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("新建助手预设") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = name, onValueChange = { name = it },
+                    label = { Text("名字，比如：健身教练") }, singleLine = true
+                )
+                OutlinedTextField(
+                    value = prompt, onValueChange = { prompt = it },
+                    label = { Text("它是什么身份、怎么回答") },
+                    modifier = Modifier.heightIn(min = 90.dp)
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                if (name.trimmed().isEmpty() || prompt.trimmed().isEmpty()) return@TextButton
+                store.addPreset(name, prompt)
+                onDismiss()
+            }) { Text("保存") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
+        }
+    )
+}
+
+@Composable
+fun PresetChips(store: Store, onPick: (AssistantPreset) -> Unit) {
+    var showAdd by remember { mutableStateOf(false) }
+    Row(
+        Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        for (preset in store.allPresets) {
+            Row(
+                Modifier.glass(16).clickable { onPick(preset) }
+                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(preset.name, fontSize = 14.sp)
+                if (!preset.builtin) {
+                    Text(
+                        "✕", color = Color.Red, fontSize = 12.sp,
+                        modifier = Modifier.clickable { store.deletePreset(preset.id) }
+                            .padding(start = 6.dp)
+                    )
+                }
+            }
+        }
+        Row(
+            Modifier.glass(16).clickable { showAdd = true }
+                .padding(horizontal = 12.dp, vertical = 7.dp)
+        ) {
+            Text("＋ 新建预设", fontSize = 14.sp, color = Color(0xFF007AFF))
+        }
+    }
+    if (showAdd) AddPresetDialog(store) { showAdd = false }
+}
+
 val HELP_SECTIONS = listOf(
     "第一次使用" to "点右上角齿轮进设置 → 添加服务商，填名字、sk（API Key）、接口地址，保存。再选聊天模型：点「获取模型列表」从列表里选，或手填模型名。回到聊天页就能聊了。",
-    "服务商" to "可以存多套 sk。设置里点一套就切换，聊天页右上角也能切。点铅笔编辑名字、sk 和接口地址，左滑可以删。接口地址填中转站域名就行，App 会自动补全。",
-    "聊天" to "回复是流式的，思考过程可以点开看。长按文字可以选中复制，自己发的也能选。退出聊天页面不会中断回复，回来就能看到。键盘开着时点一下聊天背景，键盘自动收起。",
+    "服务商" to "可以存多套 sk。设置里点一套就切换，聊天页右上角也能切。点铅笔编辑名字、sk 和接口地址。接口地址填中转站域名就行，App 会自动补全。编辑页还能填自定义请求头，每行一个，格式「名字: 值」，个别中转需要特殊头时用。",
+    "聊天" to "回复是流式的，思考过程可以点开看。长按文字可以选中复制，自己发的也能选。长按 AI 的回复可以朗读、复制全文。退出聊天页面不会中断回复，回来就能看到。键盘开着时点一下聊天背景，键盘自动收起。",
     "发图片、视频、文件" to "点输入框左边的 + ：发照片让 AI 看图；发视频会截取画面给 AI 看，自己发的视频点开能播放；发文件可以读文本、PDF、Word、Excel、PPT 里的文字。想要文件直接打字说「给我一个 Excel」「生成一个 Word 文档」，App 会把内容打包成真文件发给你，点文件卡片就能分享保存。复杂任务它会自己一步步做：打开链接、下载文件、整理成 Excel 一气呵成，步骤不在聊天里刷屏，只给你结果（模型不支持工具时自动退回普通聊天；云电脑本地慢速模型会自动少带历史、链接先抓，只跑一轮，免得等太久）。",
     "打开链接" to "直接把链接发给 AI，App 会先打开网页把内容读给它，再回答你。需要提取码的下载页只能读到页面信息，下不了文件。",
     "生成图片" to "不用点按钮，直接打字说「生成一张图片：粉色的小猪」，App 自动在所有服务商里找能生图的模型。生成好的图片长按可以保存到相册和分享。sk 生不了图时 App 会自动换免费图源给你弄一张，不会让你空手。",
@@ -2292,6 +2748,11 @@ val HELP_SECTIONS = listOf(
     "思考强度" to "自动：模型自己决定；不思考：最快；低/中/高：想得越久答得越细；拉满：想最久。模型不一定都认这个设置，不认就没效果。",
     "对话管理" to "主页从左往右划进设置。长按对话可以改名、删除。打开旧对话会自动停在最新消息。",
     "报错怎么办" to "App 会把错误说成人话：sk 不对、余额不足、地址或模型名写错、太频繁、服务器忙、网络断开（开了代理时先关代理或把接口域名设直连试试）。",
+    "多把 sk 轮换" to "一套服务商可以填多把 sk，一行一把（或用逗号隔开）。聊天时一把钥匙不对、余额不足、被限流或服务器忙，App 会自动换下一把重试，不用你手动切换；上次成功的那把下次优先用。生图、生视频、获取模型列表也一样轮换。",
+    "配置导入导出" to "设置 → 配置导入导出：点「导出配置」把所有服务商（名字、sk、接口地址、模型）复制成一段文本，换手机或和苹果版之间粘贴「导入配置」就能恢复，同名服务商会覆盖更新。导出文本里含 sk，不要发给别人。",
+    "助手预设" to "主页和新对话页可以点选助手：翻译官、写作助手、编程助手、文案策划、学习导师、生活助手，选了就按它的身份开新对话。也能在设置 → 助手预设里自己新增、删除。全局系统提示词仍然最高优先级，叠加在预设之上。",
+    "长期记忆" to "设置 → 长期记忆打开后，可以手动添加、删除要记住的事；聊天里直接说「记住：我不吃香菜」也会自动存。开启时每轮都会带上，AI 回答会自然用上。关掉开关就不带了，存的内容还在。",
+    "朗读与语音输入" to "长按 AI 的回复点「朗读」可以听它读出来，再长按点「停止朗读」停下。输入框旁边的麦克风按钮是语音输入，第一次用要给麦克风权限，说完自动变成文字，检查一下再发送。",
     "反馈与分享" to "设置 → 关于：点「反馈」提交问题，写清怎么复现；点「分享」把下载链接发给朋友。"
 )
 
@@ -2373,10 +2834,11 @@ val slowLocal = store.active.model.trimmed().lowercase().contains("pojia") ||
 store.active.baseURL.lowercase().contains(".ts.net")
 val history = JSONArray()
 val sys = store.systemPrompt.trimmed()
-if (sys.isNotEmpty()) {
+val combinedSys = store.combinedSystemPrompt(conv)
+if (combinedSys.isNotEmpty()) {
 history.put(
 JSONObject().put("role", "system")
-.put("content", "\n$sys")
+.put("content", "\n$combinedSys")
 )
 }
 val window = conv.messages
@@ -2427,7 +2889,7 @@ conv.messages.add(reply)
 store.touchConversations()
 }
 lastFinish = null
-val client = APIClient(store.active.baseURL, store.trimmedKey)
+val client = store.clientFor(store.active)
 val model = store.active.model.trimmed()
 val effort = store.reasoningEffort
 
@@ -2627,7 +3089,7 @@ conv.messages.add(reply)
 store.touchConversations()
 
 var vp = store.videoProvider
-var client = APIClient(vp.baseURL, store.keyFor(vp).trimmed())
+var client = store.clientFor(vp)
 val rawChosen = (vp.videoModel?: "").trimmed()
 val chosen = if (VideoModelPicker.keywords.any { rawChosen.lowercase().contains(it) }) rawChosen else ""
 val size = videoSize
@@ -2655,7 +3117,7 @@ it.content = "识别到生视频模型 $found，正在生成…一般要 1～5 �
 var foundAny = false
 for (other in store.providers) {
 if (other.id == vp.id || store.keyFor(other).trimmed().isEmpty()) continue
-val c2 = APIClient(other.baseURL, store.keyFor(other).trimmed())
+val c2 = store.clientFor(other)
 val list2 = try { c2.listModels() } catch (e: Exception) {
 if (e is CancellationException) throw e
 emptyList()
@@ -2760,9 +3222,9 @@ conv.messages.add(reply)
 store.touchConversations()
 
 val history = JSONArray()
-val sys = store.systemPrompt.trimmed()
-if (sys.isNotEmpty()) {
-history.put(JSONObject().put("role", "system").put("content", "\n$sys"))
+val combinedSys = store.combinedSystemPrompt(conv)
+if (combinedSys.isNotEmpty()) {
+history.put(JSONObject().put("role", "system").put("content", "\n$combinedSys"))
 }
 for (m in conv.messages.dropLast(1)) {
 if (m.role == "assistant" && m.content.isEmpty()) continue
@@ -2771,7 +3233,7 @@ history.put(m.apiPayload())
 }
 history.put(JSONObject().put("role", "user").put("content", FileGen.instruction(kind)))
 val title = conv.title
-val client = APIClient(store.active.baseURL, store.trimmedKey)
+val client = store.clientFor(store.active)
 val model = store.active.model.trimmed()
 
 streamJob = scope.launch {
@@ -2822,7 +3284,7 @@ conv.messages.add(reply)
 store.touchConversations()
 
 var ip = store.imageProvider
-var client = APIClient(ip.baseURL, store.keyFor(ip).trimmed())
+var client = store.clientFor(ip)
 val rawChosen = (ip.imageModel ?: "").trimmed()
 val chosen = if (ImageModelPicker.keywords.any { rawChosen.lowercase().contains(it) }) rawChosen else ""
 
@@ -2848,7 +3310,7 @@ it.content = "识别到生图模型 $found，正在生成…一般要几十秒�
 var foundAny = false
 for (other in store.providers) {
 if (other.id == ip.id || store.keyFor(other).trimmed().isEmpty()) continue
-val c2 = APIClient(other.baseURL, store.keyFor(other).trimmed())
+val c2 = store.clientFor(other)
 val list2 = try { c2.listModels() } catch (e: Exception) {
 if (e is CancellationException) throw e
 emptyList()
@@ -2928,6 +3390,18 @@ return null
 
 fun send() {
 val text = input.trimmed()
+val rememberText = when {
+text.startsWith("记住：") -> text.drop(3)
+text.startsWith("记住:") -> text.drop(3)
+text.startsWith("记住") && text.length > 2 -> text.drop(2)
+else -> null
+}?.trimmed()
+if (!rememberText.isNullOrEmpty()) {
+if (!store.memoryEnabled) store.setMemoryEnabled(true)
+if (store.addMemory(rememberText)) {
+Toast.makeText(ctx, "记住了", Toast.LENGTH_SHORT).show()
+}
+}
 val prompt = videoPrompt(text)
 if (prompt!= null) {
 if (store.keyFor(store.videoProvider).trimmed().isEmpty()) {
@@ -3003,6 +3477,83 @@ store.touchConversations()
 }
 errorText = null
 generate()
+}
+
+var listening by remember { mutableStateOf(false) }
+var recognizer by remember { mutableStateOf<SpeechRecognizer?>(null) }
+DisposableEffect(Unit) {
+onDispose { recognizer?.destroy() }
+}
+
+fun startListening() {
+if (!SpeechRecognizer.isRecognitionAvailable(ctx)) {
+attachError = "这台手机没有语音识别服务，语音输入用不了。"
+return
+}
+recognizer?.destroy()
+val base = input
+val rec = SpeechRecognizer.createSpeechRecognizer(ctx)
+recognizer = rec
+rec.setRecognitionListener(object : RecognitionListener {
+override fun onReadyForSpeech(params: Bundle?) { listening = true }
+override fun onBeginningOfSpeech() {}
+override fun onRmsChanged(rmsdB: Float) {}
+override fun onBufferReceived(buffer: ByteArray?) {}
+override fun onEndOfSpeech() { listening = false }
+override fun onError(error: Int) {
+listening = false
+attachError = when (error) {
+SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT ->
+"没听清，再点麦克风说一次。"
+SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
+"没给麦克风权限，语音输入用不了。去系统设置里给极简AI开麦克风权限。"
+SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
+"语音识别连不上网，检查一下网络或关掉代理再试。"
+else -> "语音输入失败（$error），再试一次。"
+}
+}
+override fun onResults(results: Bundle?) {
+listening = false
+val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: ""
+if (text.isNotEmpty()) input = base + text
+}
+override fun onPartialResults(partialResults: Bundle?) {
+val text = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: ""
+if (text.isNotEmpty()) input = base + text
+}
+override fun onEvent(eventType: Int, params: Bundle?) {}
+})
+val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+putExtra(RecognizerIntent.EXTRA_LANGUAGE, "zh-CN")
+putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+}
+listening = true
+try {
+rec.startListening(intent)
+} catch (e: Exception) {
+listening = false
+attachError = "语音输入启动失败：${e.message}"
+}
+}
+
+val micPermissionLauncher = rememberLauncherForActivityResult(
+ActivityResultContracts.RequestPermission()
+) { granted ->
+if (granted) startListening()
+else attachError = "没给麦克风权限，语音输入用不了。去系统设置里给极简AI开麦克风权限。"
+}
+
+fun onMicClick() {
+if (listening) {
+recognizer?.stopListening()
+listening = false
+return
+}
+if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) ==
+PackageManager.PERMISSION_GRANTED
+) startListening()
+else micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
 }
 
 val mediaLauncher = rememberLauncherForActivityResult(
@@ -3127,7 +3678,8 @@ if (messages.isEmpty()) {
 Column(
 Modifier
 .fillMaxWidth()
-.weight(1f),
+.weight(1f)
+.verticalScroll(rememberScrollState()),
 horizontalAlignment = Alignment.CenterHorizontally,
 verticalArrangement = Arrangement.Center
 ) {
@@ -3137,6 +3689,23 @@ Text(
 "${store.active.name} · ${store.active.model.ifEmpty { "未设置模型"}}",
 fontSize = 13.sp, color = Color.Gray
 )
+val curPreset = conversation?.presetName
+if (!curPreset.isNullOrEmpty()) {
+Spacer(Modifier.height(6.dp))
+Text("当前助手：$curPreset", fontSize = 13.sp, color = Color(0xFF007AFF))
+}
+Spacer(Modifier.height(16.dp))
+Text("选个助手开始", fontSize = 13.sp, color = Color.Gray)
+Spacer(Modifier.height(6.dp))
+PresetChips(store) { preset ->
+val conv = store.conversation(conversationID)
+if (conv != null && conv.messages.isEmpty()) {
+conv.presetName = preset.name
+conv.presetPrompt = preset.prompt
+conv.title = preset.name
+store.touchConversations()
+}
+}
 }
 } else {
 val keyboard = LocalSoftwareKeyboardController.current
@@ -3256,6 +3825,14 @@ Spacer(Modifier.height(6.dp))
 Row(verticalAlignment = Alignment.Bottom, modifier = Modifier.animateContentSize()) {
 val hasContent = input.trimmed().isNotEmpty() || images.isNotEmpty() ||
 pendingAttachments.isNotEmpty()
+Box(
+Modifier.size(38.dp).glass(19).clickable { onMicClick() },
+contentAlignment = Alignment.Center
+) {
+Text(if (listening) "■" else "🎙", fontSize = if (listening) 13.sp else 16.sp,
+color = if (listening) Color.Red else Color.Unspecified)
+}
+Spacer(Modifier.width(8.dp))
 TextField(
 value = input,
 onValueChange = { input = it},
@@ -3378,6 +3955,8 @@ TextButton(onClick = { showProviderMenu = false}) { Text("取消")}
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun MessageRow(message: ChatMessage, isStreaming: Boolean, onContinue: (() -> Unit)?) {
+    val ctx = LocalContext.current
+    var showMenu by remember(message.id) { mutableStateOf(false) }
     val isUser = message.role == "user"
     Row(Modifier.fillMaxWidth()) {
         if (isUser) Spacer(Modifier.width(48.dp))
@@ -3474,13 +4053,37 @@ fun MessageRow(message: ChatMessage, isStreaming: Boolean, onContinue: (() -> Un
                         )
                     }
                 } else {
-                    Box(
-                        Modifier
-                            .glass(20)
-                            .animateContentSize()
-                            .padding(horizontal = 14.dp, vertical = 10.dp)
-                    ) {
-                        MarkdownText(message.content)
+                    Box {
+                        Box(
+                            Modifier
+                                .glass(20)
+                                .animateContentSize()
+                                .combinedClickable(
+                                    onClick = {},
+                                    onLongClick = { showMenu = true }
+                                )
+                                .padding(horizontal = 14.dp, vertical = 10.dp)
+                        ) {
+                            MarkdownText(message.content)
+                        }
+                        DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
+                            DropdownMenuItem(
+                                text = { Text(if (Speaker.speakingID == message.id) "停止朗读" else "朗读") },
+                                onClick = {
+                                    showMenu = false
+                                    Speaker.toggle(ctx, message.id, message.content)
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("复制全文") },
+                                onClick = {
+                                    showMenu = false
+                                    val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                    cm.setPrimaryClip(ClipData.newPlainText("极简AI", message.content))
+                                    Toast.makeText(ctx, "已复制", Toast.LENGTH_SHORT).show()
+                                }
+                            )
+                        }
                     }
                 }
             } else if (isStreaming && reasoning.isNullOrEmpty()) {
@@ -3744,6 +4347,7 @@ fun ProviderEditDialog(
     var name by remember { mutableStateOf(provider?.name ?: "") }
     var key by remember { mutableStateOf(provider?.let { store.keyFor(it) } ?: "") }
     var baseURL by remember { mutableStateOf(provider?.baseURL ?: "") }
+    var headers by remember { mutableStateOf(provider?.customHeaders ?: "") }
     var showKey by remember { mutableStateOf(false) }
 
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
@@ -3765,9 +4369,9 @@ fun ProviderEditDialog(
                         fontWeight = FontWeight.SemiBold,
                         modifier = Modifier.clickable {
                             if (provider != null) {
-                                store.updateProvider(provider, name.trimmed(), baseURL.trimmed(), key.trimmed())
+                                store.updateProvider(provider, name.trimmed(), baseURL.trimmed(), key.trimmed(), headers.trimmed())
                             } else {
-                                store.addProvider(name.trimmed(), baseURL.trimmed(), key.trimmed())
+                                store.addProvider(name.trimmed(), baseURL.trimmed(), key.trimmed(), headers.trimmed())
                             }
                             onSaved()
                             onDismiss()
@@ -3781,12 +4385,12 @@ fun ProviderEditDialog(
                     SectionCard("名字") {
                         PlainField(name, { name = it }, "给这一套起个名字，比如 DeepSeek")
                     }
-                    SectionCard("API Key（sk）") {
+                    SectionCard("API Key（sk）", footer = "多把 sk 一行一把（或逗号隔开），一把不行自动换下一把。") {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Box(Modifier.weight(1f)) {
                                 PlainField(
                                     key, { key = it }, "sk-...",
-                                    password = !showKey
+                                    password = !showKey, singleLine = false
                                 )
                             }
                             Text(
@@ -3800,6 +4404,9 @@ fun ProviderEditDialog(
                     SectionCard("接口地址") {
                         PlainField(baseURL, { baseURL = it }, "https://api.openai.com/v1")
                     }
+                    SectionCard("自定义请求头（可不填）", footer = "每行一个，格式「名字: 值」，个别中转需要特殊头时填。") {
+                        PlainField(headers, { headers = it }, "X-API-Key: xxx", singleLine = false)
+                    }
                 }
             }
         }
@@ -3811,12 +4418,15 @@ fun PlainField(
     value: String,
     onValueChange: (String) -> Unit,
     placeholder: String,
-    password: Boolean = false
+    password: Boolean = false,
+    singleLine: Boolean = true
 ) {
     TextField(
         value = value, onValueChange = onValueChange,
         placeholder = { Text(placeholder) },
-        singleLine = true,
+        singleLine = singleLine,
+        minLines = if (singleLine) 1 else 2,
+        maxLines = if (singleLine) 1 else 6,
         visualTransformation = if (password) PasswordVisualTransformation()
         else VisualTransformation.None,
         keyboardOptions = KeyboardOptions(
@@ -3913,6 +4523,11 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
     var pickImageProvider by remember { mutableStateOf(false) }
     var showHelp by remember { mutableStateOf(false) }
     var pickEffort by remember { mutableStateOf(false) }
+    var showImport by remember { mutableStateOf(false) }
+    var importText by remember { mutableStateOf("") }
+    var importError by remember { mutableStateOf<String?>(null) }
+    var showAddPreset by remember { mutableStateOf(false) }
+    var newMemory by remember { mutableStateOf("") }
 
     val effortLabels = listOf(
         "auto" to "自动（模型默认）",
@@ -4003,6 +4618,22 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 )
             }
 
+            SectionCard("配置导入导出", footer = "导出文本里含 sk，不要发给别人。和苹果版之间也能互相导入。") {
+                Row {
+                    TextButton(onClick = {
+                        val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cm.setPrimaryClip(ClipData.newPlainText("极简AI配置", store.exportConfig()))
+                        status = "配置已复制到剪贴板，里面含 sk，不要外传。"
+                        Toast.makeText(ctx, "配置已复制，含 sk 不要外传", Toast.LENGTH_LONG).show()
+                    }) { Text("导出配置", color = Color(0xFF007AFF)) }
+                    TextButton(onClick = {
+                        importText = ""
+                        importError = null
+                        showImport = true
+                    }) { Text("导入配置", color = Color(0xFF007AFF)) }
+                }
+            }
+
             SectionCard("聊天模型") {
                 PlainField(store.active.model,
                     { v -> store.updateActive { it.copy(model = v) } },
@@ -4018,7 +4649,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                             loadingModels = true
                             scope.launch {
                                 try {
-                                    val list = APIClient(store.active.baseURL, store.trimmedKey).listModels()
+                                    val list = store.clientFor(store.active).listModels()
                                     models = list
                                     store.updateActive { it.copy(models = list) }
                                     if (store.active.model.trimmed().isEmpty() && list.isNotEmpty()) {
@@ -4059,7 +4690,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                             scope.launch {
                                 var reply = ""
                                 try {
-                                    val client = APIClient(store.active.baseURL, store.trimmedKey)
+                                    val client = store.clientFor(store.active)
                                     val msgs = JSONArray().put(
                                         JSONObject().put("role", "user").put("content", "只回复两个字：通了")
                                     )
@@ -4112,6 +4743,69 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 }
             }
 
+            SectionCard("助手预设", footer = "在主页或新对话页点选助手，就按它的身份开新对话。") {
+                for (preset in store.allPresets) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(preset.name, fontSize = 16.sp)
+                            Text(
+                                preset.prompt, fontSize = 12.sp, color = Color.Gray,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        if (!preset.builtin) {
+                            Text(
+                                "✕", fontSize = 15.sp, color = Color.Red,
+                                modifier = Modifier
+                                    .clickable { store.deletePreset(preset.id) }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                }
+                Text(
+                    "⊕ 新建预设", fontSize = 16.sp, color = Color(0xFF007AFF),
+                    modifier = Modifier.fillMaxWidth()
+                        .clickable { showAddPreset = true }
+                        .padding(vertical = 8.dp)
+                )
+            }
+
+            SectionCard("长期记忆", footer = "打开后每轮聊天都会带上这些事。聊天里说「记住：…」也会自动存进来。") {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("启用长期记忆", modifier = Modifier.weight(1f))
+                    Switch(
+                        checked = store.memoryEnabled,
+                        onCheckedChange = { store.setMemoryEnabled(it) }
+                    )
+                }
+                for (m in store.memories) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(m, modifier = Modifier.weight(1f), fontSize = 15.sp)
+                        Text(
+                            "✕", fontSize = 15.sp, color = Color.Red,
+                            modifier = Modifier
+                                .clickable { store.deleteMemory(m) }
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.weight(1f)) {
+                        PlainField(newMemory, { newMemory = it }, "比如：我不吃香菜")
+                    }
+                    TextButton(onClick = {
+                        if (store.addMemory(newMemory)) newMemory = ""
+                    }) { Text("添加", color = Color(0xFF007AFF)) }
+                }
+            }
+
             SectionCard("") {
                 Text(
                     "清空所有对话", color = Color.Red, fontSize = 16.sp,
@@ -4147,7 +4841,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 TextButton(onClick = { showHelp = true }) { Text("▤  说明", color = Color(0xFF007AFF)) }
                 Row(Modifier.fillMaxWidth()) {
                     Text("版本", modifier = Modifier.weight(1f))
-                    Text("1.6.57", color = Color.Gray)
+                    Text("1.7.0", color = Color.Gray)
                 }
             }
             Spacer(Modifier.height(24.dp))
@@ -4186,6 +4880,44 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 }
             }
         }
+    }
+    if (showImport) {
+        AlertDialog(
+            onDismissRequest = { showImport = false },
+            title = { Text("导入配置") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("把导出配置那段文本粘贴进来，同名服务商会覆盖更新。", fontSize = 14.sp, color = Color.Gray)
+                    OutlinedTextField(
+                        value = importText, onValueChange = { importText = it },
+                        label = { Text("配置文本") },
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 140.dp)
+                    )
+                    importError?.let { Text(it, color = Color.Red, fontSize = 13.sp) }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    try {
+                        val result = store.importConfig(importText)
+                        models = store.active.models
+                        status = result
+                        showImport = false
+                        Toast.makeText(ctx, result, Toast.LENGTH_LONG).show()
+                    } catch (e: IllegalArgumentException) {
+                        importError = e.message ?: "导入失败，检查一下文本。"
+                    } catch (e: Exception) {
+                        importError = "导入失败：" + friendlyError(e)
+                    }
+                }) { Text("导入") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showImport = false }) { Text("取消") }
+            }
+        )
+    }
+    if (showAddPreset) {
+        AddPresetDialog(store) { showAddPreset = false }
     }
     if (addingProvider) {
         ProviderEditDialog(store, null, onDismiss = { addingProvider = false }) {
