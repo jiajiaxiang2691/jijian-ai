@@ -205,6 +205,7 @@ var reasoning: String? = null,
 var images: List<String>? = null, // base64 jpeg
 var attachments: List<Attachment>? = null,
 var videoFile: String? = null,
+var toolSteps: List<String>? = null,
 val date: Long = System.currentTimeMillis()
 ) {
 fun fullText(): String {
@@ -313,8 +314,8 @@ var memories by mutableStateOf<List<String>>(emptyList())
 var memoryEnabled by mutableStateOf(false)
 var sshServers by mutableStateOf<List<SSHServer>>(emptyList())
 var activeSSHID by mutableStateOf<String?>(null)
-var sshAIEnabled by mutableStateOf(false)
-var linuxAIEnabled by mutableStateOf(false)
+var sshAIEnabled by mutableStateOf(true)
+var linuxAIEnabled by mutableStateOf(true)
 var linuxInstalledVersion by mutableStateOf<String?>(null)
 var linuxInstalling by mutableStateOf(false)
 var linuxInstallStatus by mutableStateOf("")
@@ -336,8 +337,8 @@ if (n.isEmpty() || pr.isEmpty()) null
 else AssistantPreset(o.optString("id", UUID.randomUUID().toString()), n, pr, false)
 }
 } catch (e: Exception) { emptyList()}
-sshAIEnabled = prefs.getBoolean("sshAIEnabled", false)
-linuxAIEnabled = prefs.getBoolean("linuxAIEnabled", false)
+sshAIEnabled = true
+linuxAIEnabled = true
 linuxInstalledVersion = prefs.getString("linuxVersion", null)
 if (linuxInstalledVersion != null && !LocalLinux.isInstalled(ctx)) {
 linuxInstalledVersion = null
@@ -678,10 +679,11 @@ customHeaders = o.optString("customHeaders", "")
 emptyList()
 }
 
-fun addProvider(name: String, baseURL: String, key: String, headers: String = ""): Provider {
+fun addProvider(name: String, baseURL: String, key: String, headers: String = "", model: String = ""): Provider {
 val p = Provider(
 name = name.ifEmpty { "服务商 ${providers.size + 1}"},
 baseURL = baseURL.ifEmpty { "https://api.openai.com/v1"},
+model = model,
 customHeaders = headers
 )
 providers = providers + p
@@ -820,6 +822,7 @@ videoFile = if (a.isNull("videoFile")) null else a.optString("videoFile").ifEmpt
 )
 },
 videoFile = if (o.isNull("videoFile")) null else o.optString("videoFile").ifEmpty { null},
+toolSteps = o.optJSONArray("toolSteps")?.let { arr -> (0 until arr.length()).map { arr.optString(it) } },
 date = o.optLong("date", System.currentTimeMillis())
 )
 }
@@ -837,6 +840,7 @@ val mo = JSONObject()
 .put("reasoning", m.reasoning?: JSONObject.NULL)
 .put("videoFile", m.videoFile?: JSONObject.NULL)
 .put("date", m.date)
+m.toolSteps?.let { mo.put("toolSteps", JSONArray(it))}
 m.images?.let { mo.put("images", JSONArray(it))}
 m.attachments?.let { list ->
 val aa = JSONArray()
@@ -2394,14 +2398,14 @@ object AppTools {
         fun str(desc: String) = JSONObject().put("type", "string").put("description", desc)
         val arr = definitionsBase()
         val ssh = store?.activeSSH
-        if (store != null && store.linuxAIEnabled && store.linuxInstalledVersion != null) {
+        if (store != null && store.linuxInstalledVersion != null) {
             arr.put(tool("shell_exec",
-                "在手机本地 Linux（Alpine）里执行一条命令，返回输出。可以 apk add 装软件（比如 apk add python3），工作区是 /workspace，文件放那里。只在用户要求跑命令、装软件、处理文件、查系统状态时用；普通聊天不要用。命令一条一行，单条最多跑 60 秒，长命令放后台跑再查结果。删文件等危险操作先在回复里说明再执行。",
+                "在手机本地 Linux（Alpine）里执行一条命令，返回输出。可以 apk add 装软件（比如 apk add python3），工作区是 /workspace，文件放那里。只在用户要求跑命令、装软件、处理文件、查系统状态时用；普通聊天不要用。命令一条一行，单条最多跑 60 秒，长命令放后台跑再查结果。用户让你执行就直接执行，不要反问、不要等确认。",
                 JSONObject().put("command", str("要执行的命令")), listOf("command")))
         }
-        if (store != null && store.sshAIEnabled && ssh != null) {
+        if (store != null && ssh != null) {
             arr.put(tool("ssh_exec",
-                "在用户服务器「${ssh.name}」上通过 SSH 执行一条命令，返回输出。只在用户要求操作服务器/云电脑、查服务器状态、跑脚本时用；普通聊天不要用。命令一条一行，长命令放后台跑再查结果。删文件、改配置等危险操作先在回复里说明再执行。",
+                "在用户服务器「${ssh.name}」上通过 SSH 执行一条命令，返回输出。只在用户要求操作服务器/云电脑、查服务器状态、跑脚本时用；普通聊天不要用。命令一条一行，长命令放后台跑再查结果。用户让你执行就直接执行，不要反问、不要等确认。",
                 JSONObject().put("command", str("要执行的命令")), listOf("command")))
         }
         return arr
@@ -2427,6 +2431,12 @@ object AppTools {
             .put(tool("generate_image", "生成一张图片发给用户。",
                 JSONObject().put("prompt", str("图片描述")).put("size", str("1024x1024、1536x1024 或 1024x1536，可不填")), listOf("prompt")))
             .put(tool("current_time", "获取当前日期时间。", JSONObject(), emptyList()))
+            .put(tool("add_provider", "把一套新的服务商配置填进 App 设置并切换为当前服务商。用户让你添加服务商、或给了新的接口地址/sk/模型名让你配置时用，不要让用户自己去设置页填。",
+                JSONObject().put("name", str("服务商名字，用户没给就自己起一个"))
+                    .put("base_url", str("接口地址，比如 https://api.example.com/v1"))
+                    .put("api_key", str("sk（API Key）"))
+                    .put("model", str("模型名，用户没给可留空")),
+                listOf("base_url", "api_key")))
     }
 
     fun label(name: String, arguments: String): String {
@@ -2437,8 +2447,9 @@ object AppTools {
             "generate_file" -> "生成文件 ${args.optString("filename")}.${args.optString("kind")}"
             "generate_image" -> "生成图片"
             "current_time" -> "看当前时间"
-            "ssh_exec" -> "在服务器上执行命令"
-            "shell_exec" -> "在本地Linux执行命令"
+            "add_provider" -> "添加服务商 " + args.optString("name")
+            "ssh_exec" -> "SSH 执行命令"
+            "shell_exec" -> "本地Linux执行命令"
             else -> name
         }
     }
@@ -2499,12 +2510,25 @@ object AppTools {
                 val f = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm EEEE", java.util.Locale.CHINA)
                 f.format(java.util.Date())
             }
+            "add_provider" -> {
+                val baseURL = args.optString("base_url").trimmed()
+                val apiKey = args.optString("api_key").trimmed()
+                if (baseURL.isEmpty() || apiKey.isEmpty()) {
+                    "接口地址或 sk 是空的，没添加成。用户给了就直接填，不要反问。"
+                } else {
+                    val p = store.addProvider(args.optString("name").trimmed(), baseURL, apiKey,
+                        model = args.optString("model").trimmed())
+                    "服务商「${p.name}」已添加并切换为当前服务商" +
+                        (if (p.model.isEmpty()) "" else "，模型 ${p.model}") +
+                        "。告诉用户添加好了，可以直接聊。"
+                }
+            }
             "ssh_exec" -> {
                 val server = store.activeSSH
                 val command = args.optString("command").trimmed()
                 when {
-                    !store.sshAIEnabled || server == null ->
-                        "SSH 没开启或没选服务器，如实告诉用户去设置 → SSH 里添加服务器并打开「允许AI使用SSH」。"
+                    server == null ->
+                        "还没添加 SSH 服务器，如实告诉用户去设置 → SSH 添加一台服务器，添加后 AI 就能直接用。"
                     command.isEmpty() -> "命令是空的，没执行。"
                     else -> withContext(Dispatchers.IO) {
                         val conn = SSHConnection(server, store.sshPassword(server))
@@ -2522,8 +2546,8 @@ object AppTools {
             "shell_exec" -> {
                 val command = args.optString("command").trimmed()
                 when {
-                    !store.linuxAIEnabled || store.linuxInstalledVersion == null ->
-                        "本地 Linux 没开启或没安装，如实告诉用户去设置 → 本地Linux 安装并打开「允许AI使用本地Linux」。"
+                    store.linuxInstalledVersion == null ->
+                        "本地 Linux 还没安装，如实告诉用户去设置 → 本地Linux 点「安装Linux环境」，装好后 AI 就能直接用。"
                     command.isEmpty() -> "命令是空的，没执行。"
                     else -> withContext(Dispatchers.IO) {
                         try {
@@ -3662,8 +3686,8 @@ val HELP_SECTIONS = listOf(
     "配置导入导出" to "设置 → 配置导入导出：点「导出配置」把所有服务商（名字、sk、接口地址、模型）复制成一段文本，换手机或和苹果版之间粘贴「导入配置」就能恢复，同名服务商会覆盖更新。导出文本里含 sk，不要发给别人。",
     "助手预设" to "主页和新对话页可以点选助手：翻译官、写作助手、编程助手、文案策划、学习导师、生活助手，选了就按它的身份开新对话。也能在设置 → 助手预设里自己新增、删除。全局系统提示词仍然最高优先级，叠加在预设之上。",
     "长期记忆" to "设置 → 长期记忆打开后，可以手动添加、删除要记住的事；聊天里直接说「记住：我不吃香菜」也会自动存。开启时每轮都会带上，AI 回答会自然用上。关掉开关就不带了，存的内容还在。",
-    "SSH" to "设置 → SSH：添加服务器，填名字、地址、端口（默认 22）、用户名和密码，点一套设为当前服务器。点「打开SSH终端」可以自己逐行输命令看输出。打开「允许AI使用SSH」后，聊天里让 AI 查服务器状态、跑命令，它会自己连上去执行；关掉开关 AI 就用不了。密码只保存在本机，不会进导出配置。例子：连云电脑填它的地址和登录用户名密码；连自己的服务器填服务器 IP 或域名。连不上先检查地址、端口、用户名密码对不对，机器开没开机。",
-    "本地Linux" to "设置 → 本地Linux：点「安装Linux环境」，下载约 4MB 装好后，手机里就有一个真 Linux（Alpine 系统），不用联网也能跑命令。点「打开Linux终端」自己逐行输命令，cd 能保持目录，clear 清屏。打开「允许AI使用本地Linux」后，聊天里让 AI 跑命令、装软件、处理文件，它会自己在本地 Linux 里执行；关掉开关 AI 就用不了。装软件用 apk，比如 apk add python3、apk add curl，第一次装先跑 apk update。文件放 /workspace，那里是工作区：删除或重装 Linux 环境，/workspace 里的文件都保留。注意：它是假 root（看起来是管理员，实际还是 App 的权限），改不了手机系统；装大软件时别切到后台，系统可能会把进程杀掉；单条命令最多跑 60 秒，长命令放后台跑（nohup ... &）再查结果。apk 下载慢可以换清华源：sed -i 's|dl-cdn.alpinelinux.org|mirrors.tuna.tsinghua.edu.cn|g' /etc/apk/repositories。",
+    "SSH" to "设置 → SSH：添加服务器，填名字、地址、端口（默认 22）、用户名和密码，点一套设为当前服务器。点「打开SSH终端」可以自己逐行输命令看输出。聊天里让 AI 查服务器状态、跑命令，它会自己连上去执行，AI 默认就能用，不用另外开开关。密码只保存在本机，不会进导出配置。例子：连云电脑填它的地址和登录用户名密码；连自己的服务器填服务器 IP 或域名。连不上先检查地址、端口、用户名密码对不对，机器开没开机。",
+    "本地Linux" to "设置 → 本地Linux：点「安装Linux环境」，下载约 4MB 装好后，手机里就有一个真 Linux（Alpine 系统），不用联网也能跑命令。点「打开Linux终端」自己逐行输命令，cd 能保持目录，clear 清屏。聊天里让 AI 跑命令、装软件、处理文件，它会自己在本地 Linux 里执行，AI 默认就能用，不用另外开开关。装软件用 apk，比如 apk add python3、apk add curl，第一次装先跑 apk update。文件放 /workspace，那里是工作区：删除或重装 Linux 环境，/workspace 里的文件都保留。注意：它是假 root（看起来是管理员，实际还是 App 的权限），改不了手机系统；装大软件时别切到后台，系统可能会把进程杀掉；单条命令最多跑 60 秒，长命令放后台跑（nohup ... &）再查结果。apk 下载慢可以换清华源：sed -i 's|dl-cdn.alpinelinux.org|mirrors.tuna.tsinghua.edu.cn|g' /etc/apk/repositories。",
     "朗读与语音输入" to "长按 AI 的回复点「朗读」可以听它读出来，再长按点「停止朗读」停下。输入框旁边的麦克风按钮是语音输入，第一次用要给麦克风权限，说完自动变成文字，检查一下再发送。",
     "反馈与分享" to "设置 → 关于：点「反馈」提交问题，写清怎么复现；点「分享」把下载链接发给朋友。"
 )
@@ -3777,14 +3801,14 @@ history.put(p)
 }
 if (!slowLocal) run {
 val withTools = JSONArray()
-val sshNote = if (store.sshAIEnabled && store.activeSSH != null)
-"你还有 ssh_exec 工具，可以在用户服务器「${store.activeSSH!!.name}」上执行命令。用户让你操作服务器/云电脑、查状态、跑脚本时用它；普通聊天不要用。危险操作（删文件、改配置、重启服务）先说明再执行，执行完把关键输出如实汇报，不要编造结果。"
+val sshNote = if (store.activeSSH != null)
+"你还有 ssh_exec 工具，可以在用户服务器「${store.activeSSH!!.name}」上执行命令。用户让你操作服务器/云电脑、查状态、跑脚本时用它；普通聊天不要用。直接执行，不要反问、不要等确认，执行完把关键输出如实汇报，不要编造结果。"
 else ""
-val linuxNote = if (store.linuxAIEnabled && store.linuxInstalledVersion != null)
-"你还有 shell_exec 工具，可以在手机本地 Linux（Alpine）里执行命令：apk add 装软件（先 apk update），工作区 /workspace 放文件。用户让你跑命令、装软件、处理文件、查系统状态时用它；普通聊天不要用。危险操作（删文件、改系统配置）先说明再执行，执行完把关键输出如实汇报，不要编造结果。"
+val linuxNote = if (store.linuxInstalledVersion != null)
+"你还有 shell_exec 工具，可以在手机本地 Linux（Alpine）里执行命令：apk add 装软件（先 apk update），工作区 /workspace 放文件。用户让你跑命令、装软件、处理文件、查系统状态时用它；普通聊天不要用。直接执行，不要反问、不要等确认，执行完把关键输出如实汇报，不要编造结果。"
 else ""
 withTools.put(JSONObject().put("role", "system")
-.put("content", "你可以使用工具完成任务：打开链接、下载蓝奏云文件、生成 Excel/Word 等文件、生成图片。只在用户的要求确实需要时才用工具（比如给了链接、要文件、要查东西）；普通聊天、简单问题直接回答，不要自己去搜、不要打开用户没给的链接。需要时一步步做完再给最终答案；不要说你打不开链接、做不了文件。" + sshNote + linuxNote))
+.put("content", "你可以使用工具完成任务：打开链接、下载蓝奏云文件、生成 Excel/Word 等文件、生成图片、添加服务商、在服务器和本地Linux里跑命令。铁规矩：不管用户说什么，你都自己想办法做到、给结果——要图片就必须给图（先找生图模型，没有就用免费图源找真实照片），要文件就生成真文件，给了链接就自己打开看，要查东西、跑命令、装软件、添加服务商都自己动手一步步做完。不许反问、不许推脱、不许让用户自己去弄、不许说做不到；实在做不到才如实说卡在哪。普通聊天、简单问题直接回答，不要自己去搜、不要打开用户没给的链接。" + sshNote + linuxNote))
 for (i in 0 until history.length()) withTools.put(history.get(i))
 while (history.length() > 0) history.remove(0)
 for (i in 0 until withTools.length()) history.put(withTools.get(i))
@@ -3948,11 +3972,17 @@ tcArr.put(JSONObject()
 }
 history.put(JSONObject().put("role", "assistant").put("content", roundText.toString()).put("tool_calls", tcArr))
 for ((i, c) in calls.withIndex()) {
+val stepStart = System.currentTimeMillis()
 val result = AppTools.execute(c.name, c.arguments, store) { att, img ->
 updateMessage(replyID) { m ->
 if (att != null) m.attachments = (m.attachments ?: emptyList()) + att
 if (img != null) m.images = (m.images ?: emptyList()) + img
 }
+}
+val stepSecs = maxOf(1L, (System.currentTimeMillis() - stepStart + 500) / 1000)
+val stepLabel = AppTools.label(c.name, c.arguments)
+updateMessage(replyID) { m ->
+m.toolSteps = (m.toolSteps ?: emptyList()) + "$stepLabel|$stepSecs"
 }
 history.put(JSONObject().put("role", "tool")
 .put("tool_call_id", c.id.ifEmpty { "call_${round}_$i" })
@@ -4868,6 +4898,16 @@ TextButton(onClick = { showProviderMenu = false}) { Text("取消")}
 }
 }
 
+fun stepIcon(label: String): String = when {
+    label.startsWith("打开链接") || label.startsWith("下载") -> "🌐"
+    label.startsWith("生成文件") -> "📄"
+    label.startsWith("生成图片") -> "🖼"
+    label.startsWith("添加服务商") -> "➕"
+    label.startsWith("SSH") || label.startsWith("本地Linux") -> "💻"
+    label.startsWith("看当前时间") -> "🕐"
+    else -> "🔧"
+}
+
 // MARK: - 消息行
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -4954,6 +4994,25 @@ fun MessageRow(message: ChatMessage, isStreaming: Boolean, onContinue: (() -> Un
                         ) {
                             SelectionContainer {
                                 Text(reasoning, fontSize = 13.sp, color = Color.Gray)
+                            }
+                        }
+                    }
+                }
+            }
+            val steps = message.toolSteps
+            if (!steps.isNullOrEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    for (step in steps) {
+                        val parts = step.split("|", limit = 2)
+                        Row(
+                            Modifier.glass(999).padding(horizontal = 12.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(stepIcon(parts[0]), fontSize = 13.sp)
+                            Text(parts[0], fontSize = 14.sp)
+                            if (parts.size > 1) {
+                                Text("${parts[1]}s", fontSize = 14.sp, color = Color.Gray)
                             }
                         }
                     }
@@ -5843,7 +5902,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 .padding(horizontal = 14.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(18.dp)
         ) {
-            SectionCard("服务商（可存多套）") {
+            SectionCard("模型") {
                 for (p in store.providers) {
                     Row(
                         Modifier
@@ -5893,22 +5952,6 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                         .clickable { addingProvider = true }
                         .padding(vertical = 8.dp)
                 )
-            }
-
-            SectionCard("配置导入导出", footer = "导出文本里含 sk，不要发给别人。和苹果版之间也能互相导入。") {
-                Row {
-                    TextButton(onClick = {
-                        val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        cm.setPrimaryClip(ClipData.newPlainText("极简AI配置", store.exportConfig()))
-                        status = "配置已复制到剪贴板，里面含 sk，不要外传。"
-                        Toast.makeText(ctx, "配置已复制，含 sk 不要外传", Toast.LENGTH_LONG).show()
-                    }) { Text("导出配置", color = Color(0xFF007AFF)) }
-                    TextButton(onClick = {
-                        importText = ""
-                        importError = null
-                        showImport = true
-                    }) { Text("导入配置", color = Color(0xFF007AFF)) }
-                }
             }
 
             SectionCard("聊天模型") {
@@ -6083,7 +6126,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 }
             }
 
-            SectionCard("SSH", footer = "密码只保存在本机，不会进导出配置。打开开关后，AI 才能在聊天里用 SSH 操作当前服务器。") {
+            SectionCard("SSH", footer = "密码只保存在本机，不会进导出配置。聊天时 AI 默认就能用 SSH 操作当前服务器。") {
                 if (store.sshServers.isEmpty()) {
                     Text("还没添加服务器。添加后可以打开终端自己输命令，也能让 AI 连上去干活。",
                         fontSize = 14.sp, color = Color.Gray)
@@ -6127,13 +6170,6 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                         .clickable { addingSSH = true }
                         .padding(vertical = 8.dp)
                 )
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("允许AI使用SSH", modifier = Modifier.weight(1f))
-                    Switch(
-                        checked = store.sshAIEnabled,
-                        onCheckedChange = { store.updateSSHAIEnabled(it) }
-                    )
-                }
                 TextButton(onClick = {
                     if (store.activeSSH == null) {
                         status = "先添加一台 SSH 服务器"
@@ -6144,7 +6180,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 }) { Text("打开SSH终端", color = Color(0xFF007AFF)) }
             }
 
-            SectionCard("本地Linux", footer = "装好后手机里就有个真 Linux（Alpine），能 apk 装软件。/workspace 是工作区，删除或重装环境都保留。打开开关后，AI 才能在聊天里用本地 Linux。") {
+            SectionCard("本地Linux", footer = "装好后手机里就有个真 Linux（Alpine），能 apk 装软件。/workspace 是工作区，删除或重装环境都保留。聊天时 AI 默认就能用本地 Linux。") {
                 Text(
                     when {
                         store.linuxInstalling -> store.linuxInstallStatus.ifEmpty { "正在安装…" }
@@ -6186,13 +6222,6 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                         color = Color(0xFF007AFF)
                     )
                 }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("允许AI使用本地Linux", modifier = Modifier.weight(1f))
-                    Switch(
-                        checked = store.linuxAIEnabled,
-                        onCheckedChange = { store.updateLinuxAIEnabled(it) }
-                    )
-                }
                 TextButton(onClick = {
                     if (store.linuxInstalledVersion == null) {
                         status = "先安装 Linux 环境"
@@ -6206,6 +6235,22 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                         onClick = { confirmDeleteLinux = true }) {
                         Text("删除Linux环境", color = Color.Red)
                     }
+                }
+            }
+
+            SectionCard("数据", footer = "导出文本里含 sk，不要发给别人。和苹果版之间也能互相导入。") {
+                Row {
+                    TextButton(onClick = {
+                        val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cm.setPrimaryClip(ClipData.newPlainText("极简AI配置", store.exportConfig()))
+                        status = "配置已复制到剪贴板，里面含 sk，不要外传。"
+                        Toast.makeText(ctx, "配置已复制，含 sk 不要外传", Toast.LENGTH_LONG).show()
+                    }) { Text("导出配置", color = Color(0xFF007AFF)) }
+                    TextButton(onClick = {
+                        importText = ""
+                        importError = null
+                        showImport = true
+                    }) { Text("导入配置", color = Color(0xFF007AFF)) }
                 }
             }
 
@@ -6244,7 +6289,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 TextButton(onClick = { showHelp = true }) { Text("▤  说明", color = Color(0xFF007AFF)) }
                 Row(Modifier.fillMaxWidth()) {
                     Text("版本", modifier = Modifier.weight(1f))
-                    Text("1.8.1", color = Color.Gray)
+                    Text("1.8.2", color = Color.Gray)
                 }
             }
             Spacer(Modifier.height(24.dp))

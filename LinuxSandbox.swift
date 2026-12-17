@@ -197,7 +197,6 @@ final class LinuxSandbox: ObservableObject {
 
 struct LinuxSettingsSection: View {
     @ObservedObject private var linux = LinuxSandbox.shared
-    @Binding var aiEnabled: Bool
     @State private var confirmDelete = false
 
     var body: some View {
@@ -232,7 +231,6 @@ struct LinuxSettingsSection: View {
                 } label: {
                     Label("打开Linux终端", systemImage: "terminal")
                 }
-                Toggle("允许AI使用本地Linux", isOn: $aiEnabled)
                 Button(role: .destructive) {
                     confirmDelete = true
                 } label: {
@@ -249,7 +247,7 @@ struct LinuxSettingsSection: View {
         } header: {
             Text("本地Linux")
         } footer: {
-            Text("打开「允许AI使用本地Linux」后，聊天时 AI 能在这个 Linux 里执行命令、装软件、处理文件（危险操作会先问你）；关掉就只有你自己能用终端。文件放 /workspace 里，删环境也不会丢。速度是模拟出来的，比真电脑慢，装大软件要有点耐心。")
+            Text("聊天时 AI 默认就能在这个 Linux 里执行命令、装软件、处理文件，你也可以打开终端自己敲。文件放 /workspace 里，删环境也不会丢。速度是模拟出来的，比真电脑慢，装大软件要有点耐心。")
         }
         .confirmationDialog("删除Linux环境？装过的软件和系统里的文件会没，/workspace 里的文件保留。",
                             isPresented: $confirmDelete, titleVisibility: .visible) {
@@ -401,12 +399,14 @@ struct LinuxTerminalView: View {
                 }
             } else {
                 let full = "cd '\(cwd)' && \(cmd)"
+                var streamed = false
                 let r = await linux.run(command: full, timeout: 60) { chunk in
+                    if !chunk.isEmpty { streamed = true }
                     append(chunk)
                 }
                 if r.timedOut {
                     append("这条命令跑了 60 秒还没完，已停掉。装大软件或跑长任务时，把命令拆小一点，或先在聊天里让 AI 分步做。")
-                } else if r.exitCode != 0 && r.output.isEmpty {
+                } else if r.exitCode != 0 && r.output.isEmpty && !streamed {
                     append("命令没跑成（退出码 \(r.exitCode)）。")
                 }
             }

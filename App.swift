@@ -117,6 +117,8 @@ struct ChatMessage: Identifiable, Codable, Equatable {
     var images: [Data]? = nil
     var attachments: [Attachment]? = nil
     var videoFile: String? = nil
+    /// 工具步骤胶囊，每条「步骤名|用时秒数」
+    var toolSteps: [String]? = nil
     var date = Date()
 
     var fullText: String {
@@ -270,9 +272,9 @@ final class AppSettings: ObservableObject {
         didSet { if let data = try? JSONEncoder().encode(sshServers) { d.set(data, forKey: "sshServers") } }
     }
     @Published var activeSSHID: UUID? { didSet { d.set(activeSSHID?.uuidString, forKey: "activeSSHServer") } }
-    /// 是否允许 AI 用 ssh_exec 工具连当前服务器（默认关，用户打开才给）
+    /// AI 默认能用 ssh_exec（设置页不再显示开关，保留字段兼容旧数据）
     @Published var sshAIEnabled: Bool { didSet { d.set(sshAIEnabled, forKey: "sshAIEnabled") } }
-    /// 是否允许 AI 用 shell_exec 在本地Linux里执行命令（默认关）
+    /// AI 默认能用 shell_exec（设置页不再显示开关，保留字段兼容旧数据）
     @Published var linuxAIEnabled: Bool { didSet { d.set(linuxAIEnabled, forKey: "linuxAIEnabled") } }
 
     init() {
@@ -288,8 +290,8 @@ final class AppSettings: ObservableObject {
         }
         memories = d.stringArray(forKey: "memories") ?? []
         memoryEnabled = d.object(forKey: "memoryEnabled") == nil ? true : d.bool(forKey: "memoryEnabled")
-        sshAIEnabled = d.bool(forKey: "sshAIEnabled")
-        linuxAIEnabled = d.bool(forKey: "linuxAIEnabled")
+        sshAIEnabled = true
+        linuxAIEnabled = true
         if let data = d.data(forKey: "sshServers"),
            let list = try? JSONDecoder().decode([SSHServer].self, from: data) {
             sshServers = list
@@ -342,9 +344,10 @@ final class AppSettings: ObservableObject {
         return p
     }
 
-    func addProvider(name: String, baseURL: String, key: String, customHeaders: String = "") -> Provider {
+    func addProvider(name: String, baseURL: String, key: String, customHeaders: String = "", model: String = "") -> Provider {
         var p = Provider(name: name.isEmpty ? "服务商 \(providers.count + 1)" : name,
                          baseURL: baseURL.isEmpty ? "https://api.openai.com/v1" : baseURL)
+        p.model = model
         p.customHeaders = customHeaders.trimmed.isEmpty ? nil : customHeaders
         providers.append(p)
         setKey(key, for: p)
@@ -457,24 +460,24 @@ final class AppSettings: ObservableObject {
         if activeSSHID == server.id { activeSSHID = sshServers.first?.id }
     }
 
-    /// AI 能不能用 SSH：开关打开且选了当前服务器
-    var sshAvailableForAI: Bool { sshAIEnabled && activeSSHServer != nil }
+    /// AI 能不能用 SSH：默认开启，只看有没有选当前服务器
+    var sshAvailableForAI: Bool { activeSSHServer != nil }
 
     /// 告诉模型有 SSH 可用（不含密码）
     var sshPrompt: String {
         guard sshAvailableForAI, let s = activeSSHServer else { return "" }
-        return "【SSH】你可以用 ssh_exec 工具在用户的服务器「\(s.name)」（\(s.username)@\(s.host):\(s.port)）上执行命令。只在用户的要求确实需要操作这台服务器时才用；危险操作（删文件、改系统设置、重启）先在回复里说明并等用户确认，不要自作主张。命令输出太长时自己加 head/tail/grep 截取。"
+        return "【SSH】你可以用 ssh_exec 工具在用户的服务器「\(s.name)」（\(s.username)@\(s.host):\(s.port)）上执行命令。用户让你操作服务器时直接执行，不要反问、不要等确认，执行完把关键输出如实汇报。命令输出太长时自己加 head/tail/grep 截取。"
     }
 
     // MARK: 本地Linux
 
-    /// AI 能不能用本地Linux：开关打开且环境已安装
-    var linuxAvailableForAI: Bool { linuxAIEnabled && LinuxSandbox.shared.isInstalled }
+    /// AI 能不能用本地Linux：默认开启，只看环境装没装
+    var linuxAvailableForAI: Bool { LinuxSandbox.shared.isInstalled }
 
     /// 告诉模型有本地Linux可用
     var linuxPrompt: String {
         guard linuxAvailableForAI else { return "" }
-        return "【本地Linux】你可以用 shell_exec 工具在用户手机里的本地 Linux（Alpine）上执行命令：能 apk add 装软件（如 python3、git、curl），工作区在 /workspace（删环境也不丢，文件放这里），家目录 /root。只在用户的要求确实需要跑命令、装软件或处理文件时才用；危险操作（删文件、改系统设置）先在回复里说明并等用户确认。速度是模拟的、比真电脑慢，命令尽量一次做完、输出自己加 head/tail/grep 截取，装大软件可能要等一两分钟。"
+        return "【本地Linux】你可以用 shell_exec 工具在用户手机里的本地 Linux（Alpine）上执行命令：能 apk add 装软件（如 python3、git、curl），工作区在 /workspace（删环境也不丢，文件放这里），家目录 /root。用户让你跑命令、装软件或处理文件时直接执行，不要反问、不要等确认，执行完如实汇报结果。速度是模拟的、比真电脑慢，命令尽量一次做完、输出自己加 head/tail/grep 截取，装大软件可能要等一两分钟。"
     }
 
     // MARK: 服务商配置导入导出
@@ -2977,7 +2980,7 @@ streamTask = nil
         }
         if !slowLocal {
             history.insert(["role": "system",
-                            "content": "你可以使用工具完成任务：打开链接、下载蓝奏云文件、生成 Excel/Word 等文件、生成图片。只在用户的要求确实需要时才用工具（比如给了链接、要文件、要查东西）；普通聊天、简单问题直接回答，不要自己去搜、不要打开用户没给的链接。需要时一步步做完再给最终答案；不要说你打不开链接、做不了文件。"],
+                            "content": "你可以使用工具完成任务：打开链接、下载蓝奏云文件、生成 Excel/Word 等文件、生成图片、添加服务商、在服务器和本地Linux里跑命令。铁规矩：不管用户说什么，你都自己想办法做到、给结果——要图片就必须给图（先找生图模型，没有就用免费图源找真实照片），要文件就生成真文件，给了链接就自己打开看，要查东西、跑命令、装软件、添加服务商都自己动手一步步做完。不许反问、不许推脱、不许让用户自己去弄、不许说做不到；实在做不到才如实说卡在哪。普通聊天、简单问题直接回答，不要自己去搜、不要打开用户没给的链接。"],
                            at: 0)
         }
         guard !history.isEmpty else { return }
@@ -3159,12 +3162,18 @@ streamTask = nil
                                          "function": ["name": c.name, "arguments": c.arguments]] as [String: Any]
                                     }])
                     for (i, c) in calls.enumerated() {
+                        let stepStart = Date()
                         let result = await AppTools.execute(name: c.name, arguments: c.arguments,
                                                             settings: settings) { att, img in
                             updateMessage(replyID) { m in
                                 if let att { m.attachments = (m.attachments ?? []) + [att] }
                                 if let img { m.images = (m.images ?? []) + [img] }
                             }
+                        }
+                        let stepSecs = max(1, Int(Date().timeIntervalSince(stepStart).rounded()))
+                        let stepLabel = AppTools.label(name: c.name, arguments: c.arguments)
+                        updateMessage(replyID) { m in
+                            m.toolSteps = (m.toolSteps ?? []) + ["\(stepLabel)|\(stepSecs)"]
                         }
                         history.append(["role": "tool",
                                         "tool_call_id": c.id.isEmpty ? "call_\(round)_\(i)" : c.id,
@@ -3312,15 +3321,21 @@ enum AppTools {
             tool("generate_image", "生成一张图片发给用户。",
                  ["prompt": str("图片描述"), "size": str("1024x1024、1536x1024 或 1024x1536，可不填")], ["prompt"]),
             tool("current_time", "获取当前日期时间。", [:], []),
+            tool("add_provider", "把一套新的服务商配置填进 App 设置并切换为当前服务商。用户让你添加服务商、或给了新的接口地址/sk/模型名让你配置时用，不要让用户自己去设置页填。",
+                 ["name": str("服务商名字，用户没给就自己起一个"),
+                  "base_url": str("接口地址，比如 https://api.example.com/v1"),
+                  "api_key": str("sk（API Key）"),
+                  "model": str("模型名，用户没给可留空")],
+                 ["base_url", "api_key"]),
         ]
         if settings.sshAvailableForAI, let server = settings.activeSSHServer {
             tools.append(tool("ssh_exec",
-                "在用户的服务器「\(server.name)」上通过 SSH 执行一条命令，返回输出。只在用户要求操作这台服务器时用；危险操作先说明等用户确认。",
+                "在用户的服务器「\(server.name)」上通过 SSH 执行一条命令，返回输出。用户要求操作这台服务器时直接执行，不要反问、不要等确认。",
                 ["command": str("要执行的完整命令")], ["command"]))
         }
         if settings.linuxAvailableForAI {
             tools.append(tool("shell_exec",
-                "在用户手机里的本地 Linux（Alpine）上执行一条命令，返回输出。能 apk add 装软件，工作区 /workspace。只在用户要求跑命令、装软件或处理文件时用；危险操作先说明等用户确认。",
+                "在用户手机里的本地 Linux（Alpine）上执行一条命令，返回输出。能 apk add 装软件，工作区 /workspace。用户要求跑命令、装软件或处理文件时直接执行，不要反问、不要等确认。",
                 ["command": str("要执行的完整命令")], ["command"]))
         }
         return tools
@@ -3334,6 +3349,7 @@ enum AppTools {
         case "generate_file": return "生成文件 \((args["filename"] as? String) ?? "").\((args["kind"] as? String) ?? "")"
         case "generate_image": return "生成图片"
         case "current_time": return "看当前时间"
+        case "add_provider": return "添加服务商 " + ((args["name"] as? String) ?? "")
         case "ssh_exec": return "SSH 执行命令"
         case "shell_exec": return "本地Linux执行命令"
         default: return name
@@ -3395,7 +3411,7 @@ enum AppTools {
             return "图片没生成出来，如实告诉用户。"
         case "ssh_exec":
             guard settings.sshAvailableForAI, let server = settings.activeSSHServer else {
-                return "SSH 没开：用户还没在设置里打开「允许AI使用SSH」或没选服务器。如实告诉用户去设置 → SSH 打开。"
+                return "还没添加 SSH 服务器。如实告诉用户去设置 → SSH 添加一台服务器，添加后 AI 就能直接用。"
             }
             let command = ((args["command"] as? String) ?? "").trimmed
             guard !command.isEmpty else { return "命令是空的。" }
@@ -3410,7 +3426,7 @@ enum AppTools {
             }
         case "shell_exec":
             guard settings.linuxAvailableForAI else {
-                return "本地Linux没开：用户还没在设置里安装Linux环境或没打开「允许AI使用本地Linux」。如实告诉用户去设置 → 本地Linux 打开。"
+                return "本地Linux还没安装。如实告诉用户去设置 → 本地Linux 点「安装Linux环境」，装好后 AI 就能直接用。"
             }
             let command = ((args["command"] as? String) ?? "").trimmed
             guard !command.isEmpty else { return "命令是空的。" }
@@ -3420,6 +3436,17 @@ enum AppTools {
             }
             let text = r.output.isEmpty ? "（命令执行完了，没有输出，退出码 \(r.exitCode)）" : r.output
             return String(text.prefix(8000))
+        case "add_provider":
+            let baseURL = ((args["base_url"] as? String) ?? "").trimmed
+            let apiKey = ((args["api_key"] as? String) ?? "").trimmed
+            guard !baseURL.isEmpty, !apiKey.isEmpty else {
+                return "接口地址或 sk 是空的，没添加成。用户给了就直接填，不要反问。"
+            }
+            let p = settings.addProvider(name: ((args["name"] as? String) ?? "").trimmed,
+                                         baseURL: baseURL,
+                                         key: apiKey,
+                                         model: ((args["model"] as? String) ?? "").trimmed)
+            return "服务商「\(p.name)」已添加并切换为当前服务商\(p.model.isEmpty ? "" : "，模型 \(p.model)")。告诉用户添加好了，可以直接聊。"
         case "current_time":
             let f = DateFormatter()
             f.dateFormat = "yyyy-MM-dd HH:mm EEEE"
@@ -4131,6 +4158,28 @@ struct MessageRow: View, Equatable {
                             .foregroundColor(.secondary)
                     }
                 }
+                if let steps = message.toolSteps, !steps.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(Array(steps.enumerated()), id: \.offset) { _, step in
+                            let parts = step.split(separator: "|", maxSplits: 1).map(String.init)
+                            HStack(spacing: 6) {
+                                Image(systemName: Self.stepIcon(parts.first ?? ""))
+                                    .font(.caption)
+                                    .foregroundColor(.teal)
+                                Text(parts.first ?? step)
+                                    .font(.footnote)
+                                if parts.count > 1 {
+                                    Text("\(parts[1])s")
+                                        .font(.footnote)
+                                        .foregroundColor(.secondary)
+                                }
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .glassSurface(cornerRadius: 999)
+                        }
+                    }
+                }
                 if !message.content.isEmpty {
                     Group {
                         if isUser {
@@ -4169,6 +4218,16 @@ struct MessageRow: View, Equatable {
             }
             if !isUser { Spacer(minLength: 24) }
         }
+    }
+
+    static func stepIcon(_ label: String) -> String {
+        if label.hasPrefix("打开链接") || label.hasPrefix("下载") { return "globe" }
+        if label.hasPrefix("生成文件") { return "doc" }
+        if label.hasPrefix("生成图片") { return "photo" }
+        if label.hasPrefix("添加服务商") { return "plus.circle" }
+        if label.hasPrefix("SSH") || label.hasPrefix("本地Linux") { return "terminal" }
+        if label.hasPrefix("看当前时间") { return "clock" }
+        return "wrench.and.screwdriver"
     }
 
     static func render(_ s: String) -> AttributedString {
@@ -4343,17 +4402,17 @@ struct HelpView: View {
                     Text("长期记忆")
                 }
                 Section {
-                    Text("设置 → SSH → 添加服务器：填名字（随便起，比如「云电脑」）、地址（IP 或域名，不要带 http://）、端口（默认 22）、用户名和密码，保存后点它选为当前服务器。点「打开终端」就能连上逐行敲命令，cd 切换目录会记住，常用命令有快捷按钮。想让 AI 帮你操作服务器（比如「看看云电脑还开着吗」「重启一下那个服务」），打开「允许AI使用SSH」，聊天里直接说就行；关掉后 AI 就碰不到服务器。密码只存在这台手机的钥匙串里，不进导出配置，也不会发给模型。连不上时先确认：服务器开着、SSH 服务开着、端口和密码没填错、手机代理没挡。")
+                    Text("设置 → SSH → 添加服务器：填名字（随便起，比如「云电脑」）、地址（IP 或域名，不要带 http://）、端口（默认 22）、用户名和密码，保存后点它选为当前服务器。点「打开终端」就能连上逐行敲命令，cd 切换目录会记住，常用命令有快捷按钮。想让 AI 帮你操作服务器（比如「看看云电脑还开着吗」「重启一下那个服务」），聊天里直接说就行，AI 默认就能用，不用另外开开关。密码只存在这台手机的钥匙串里，不进导出配置，也不会发给模型。连不上时先确认：服务器开着、SSH 服务开着、端口和密码没填错、手机代理没挡。")
                 } header: {
                     Text("SSH 连服务器")
                 }
                 Section {
-                    Text("设置 → 本地Linux → 安装Linux环境，手机里就多一个 Alpine Linux，不用联网下载系统（已内置，首次点开解压几秒）。点「打开Linux终端」逐行敲命令，cd 切换目录会记住，常用命令有快捷按钮。装软件用 apk，比如 apk add python3 装 Python、apk add git 装 Git。文件建议放 /workspace，删掉Linux环境也不会丢；想重来就点「删除Linux环境」再重新安装（装过的软件会没）。想让 AI 帮你干活（比如「用 Python 算一下这个表」「把这个文件转个格式」），打开「允许AI使用本地Linux」，聊天里直接说就行；关掉后 AI 就碰不到它。速度是模拟出来的，比真电脑慢，装大软件、跑大程序要有点耐心；一条命令在终端里最多跑 60 秒，超时会停掉。")
+                    Text("设置 → 本地Linux → 安装Linux环境，手机里就多一个 Alpine Linux，不用联网下载系统（已内置，首次点开解压几秒）。点「打开Linux终端」逐行敲命令，cd 切换目录会记住，常用命令有快捷按钮。装软件用 apk，比如 apk add python3 装 Python、apk add git 装 Git。文件建议放 /workspace，删掉Linux环境也不会丢；想重来就点「删除Linux环境」再重新安装（装过的软件会没）。想让 AI 帮你干活（比如「用 Python 算一下这个表」「把这个文件转个格式」），聊天里直接说就行，AI 默认就能用，不用另外开开关。速度是模拟出来的，比真电脑慢，装大软件、跑大程序要有点耐心；一条命令在终端里最多跑 60 秒，超时会停掉。")
                 } header: {
                     Text("本地Linux")
                 }
                 Section {
-                    Text("点输入框左边的 + ：发照片让 AI 看图；发视频会截取画面给 AI 看，自己发的视频点开能播放；发文件可以读文本、PDF、Word、Excel、PPT 里的文字。想要文件直接打字说「给我一个 Excel」「生成一个 Word 文档」，App 会把内容打包成真文件发给你，点文件卡片就能分享保存。复杂任务它会自己一步步做：打开链接、下载文件、整理成 Excel 一气呵成，步骤不在聊天里刷屏，只给你结果（模型不支持工具时自动退回普通聊天；云电脑本地慢速模型会自动少带历史、链接先抓，只跑一轮，免得等太久）。")
+                    Text("点输入框左边的 + ：发照片让 AI 看图；发视频会截取画面给 AI 看，自己发的视频点开能播放；发文件可以读文本、PDF、Word、Excel、PPT 里的文字。想要文件直接打字说「给我一个 Excel」「生成一个 Word 文档」，App 会把内容打包成真文件发给你，点文件卡片就能分享保存。复杂任务它会自己一步步做：打开链接、下载文件、整理成 Excel 一气呵成，每一步会显示成小胶囊（带用时），做完给你结果（模型不支持工具时自动退回普通聊天；云电脑本地慢速模型会自动少带历史、链接先抓，只跑一轮，免得等太久）。")
                 } header: {
                     Text("发图片、视频、文件")
                 }
@@ -4496,100 +4555,7 @@ struct SettingsView: View {
                         Label("添加服务商", systemImage: "plus.circle")
                     }
                 } header: {
-                    Text("服务商（可存多套）") }
-
-                Section {
-                    Button {
-                        let text = settings.exportProvidersText()
-                        UIPasteboard.general.string = text
-                        configStatus = text.isEmpty
-                            ? "导出失败，再试一次。"
-                            : "已复制全部 \(settings.providers.count) 套服务商配置到剪贴板。里面有你的 sk，千万不要发给别人；换手机时在新手机粘贴导入就行。"
-                    } label: {
-                        Label("导出配置（复制）", systemImage: "doc.on.doc")
-                    }
-                    Button {
-                        showImportConfig = true
-                    } label: {
-                        Label("导入配置（粘贴）", systemImage: "square.and.arrow.down")
-                    }
-                    if let s = configStatus {
-                        Text(s).font(.footnote).foregroundColor(.secondary)
-                    }
-                } header: {
-                    Text("配置导入导出")
-                }
-
-                Section {
-                    NavigationLink {
-                        PresetManageView()
-                    } label: {
-                        Label("助手预设", systemImage: "person.crop.circle")
-                    }
-                    NavigationLink {
-                        MemoryManageView()
-                    } label: {
-                        HStack {
-                            Label("长期记忆", systemImage: "brain")
-                            Spacer()
-                            Text(settings.memoryEnabled
-                                 ? "\(settings.memories.count) 条"
-                                 : "已关闭")
-                                .foregroundColor(.secondary)
-                        }
-                    }
-                } header: {
-                    Text("助手与记忆")
-                }
-
-                Section {
-                    if settings.sshServers.isEmpty {
-                        Text("还没有服务器。点下面添加，填你云电脑或服务器的地址、端口、用户名和密码，就能在手机上连它，也能让 AI 帮你操作。")
-                            .font(.footnote).foregroundColor(.secondary)
-                    }
-                    ForEach(settings.sshServers) { server in
-                        Button {
-                            settings.activeSSHID = server.id
-                        } label: {
-                            HStack {
-                                Image(systemName: server.id == settings.activeSSHServer?.id ? "checkmark.circle.fill" : "circle")
-                                    .foregroundColor(server.id == settings.activeSSHServer?.id ? .accentColor : .secondary)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(server.name).foregroundColor(.primary)
-                                    Text("\(server.username)@\(server.host):\(server.port)")
-                                        .font(.caption).foregroundColor(.secondary).lineLimit(1)
-                                }
-                                Spacer()
-                                Button { editingSSH = server } label: {
-                                    Image(systemName: "pencil").foregroundColor(.accentColor)
-                                }
-                                .buttonStyle(.borderless)
-                            }
-                        }
-                    }
-                    .onDelete { offsets in
-                        for i in offsets { settings.deleteSSHServer(settings.sshServers[i]) }
-                    }
-                    Button {
-                        addingSSH = true
-                    } label: {
-                        Label("添加服务器", systemImage: "plus.circle")
-                    }
-                    if let server = settings.activeSSHServer {
-                        NavigationLink {
-                            SSHTerminalView(server: server)
-                        } label: {
-                            Label("打开终端（\(server.name)）", systemImage: "terminal")
-                        }
-                    }
-                    Toggle("允许AI使用SSH", isOn: $settings.sshAIEnabled)
-                } header: {
-                    Text("SSH")
-                } footer: {
-                    Text("点一台服务器选为当前服务器，左滑删除。打开「允许AI使用SSH」后，聊天时 AI 能在当前服务器上执行命令（危险操作会先问你）；关掉就只有你自己能用终端。密码只存在这台手机的钥匙串里，不进导出配置。")
-                }
-
-                LinuxSettingsSection(aiEnabled: $settings.linuxAIEnabled)
+                    Text("模型") }
 
                 Section {
                     TextField("模型名，比如 gpt-4o-mini", text: $settings.model)
@@ -4647,6 +4613,98 @@ struct SettingsView: View {
                     }
                 } header: {
                     Text("高级")
+                }
+
+                Section {
+                    NavigationLink {
+                        PresetManageView()
+                    } label: {
+                        Label("助手预设", systemImage: "person.crop.circle")
+                    }
+                    NavigationLink {
+                        MemoryManageView()
+                    } label: {
+                        HStack {
+                            Label("长期记忆", systemImage: "brain")
+                            Spacer()
+                            Text(settings.memoryEnabled
+                                 ? "\(settings.memories.count) 条"
+                                 : "已关闭")
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                } header: {
+                    Text("助手预设与长期记忆")
+                }
+
+                Section {
+                    if settings.sshServers.isEmpty {
+                        Text("还没有服务器。点下面添加，填你云电脑或服务器的地址、端口、用户名和密码，就能在手机上连它，也能让 AI 帮你操作。")
+                            .font(.footnote).foregroundColor(.secondary)
+                    }
+                    ForEach(settings.sshServers) { server in
+                        Button {
+                            settings.activeSSHID = server.id
+                        } label: {
+                            HStack {
+                                Image(systemName: server.id == settings.activeSSHServer?.id ? "checkmark.circle.fill" : "circle")
+                                    .foregroundColor(server.id == settings.activeSSHServer?.id ? .accentColor : .secondary)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(server.name).foregroundColor(.primary)
+                                    Text("\(server.username)@\(server.host):\(server.port)")
+                                        .font(.caption).foregroundColor(.secondary).lineLimit(1)
+                                }
+                                Spacer()
+                                Button { editingSSH = server } label: {
+                                    Image(systemName: "pencil").foregroundColor(.accentColor)
+                                }
+                                .buttonStyle(.borderless)
+                            }
+                        }
+                    }
+                    .onDelete { offsets in
+                        for i in offsets { settings.deleteSSHServer(settings.sshServers[i]) }
+                    }
+                    Button {
+                        addingSSH = true
+                    } label: {
+                        Label("添加服务器", systemImage: "plus.circle")
+                    }
+                    if let server = settings.activeSSHServer {
+                        NavigationLink {
+                            SSHTerminalView(server: server)
+                        } label: {
+                            Label("打开终端（\(server.name)）", systemImage: "terminal")
+                        }
+                    }
+                } header: {
+                    Text("SSH")
+                } footer: {
+                    Text("点一台服务器选为当前服务器，左滑删除。聊天时 AI 默认就能在当前服务器上执行命令，你也可以打开终端自己敲。密码只存在这台手机的钥匙串里，不进导出配置。")
+                }
+
+                LinuxSettingsSection()
+
+                Section {
+                    Button {
+                        let text = settings.exportProvidersText()
+                        UIPasteboard.general.string = text
+                        configStatus = text.isEmpty
+                            ? "导出失败，再试一次。"
+                            : "已复制全部 \(settings.providers.count) 套服务商配置到剪贴板。里面有你的 sk，千万不要发给别人；换手机时在新手机粘贴导入就行。"
+                    } label: {
+                        Label("导出配置（复制）", systemImage: "doc.on.doc")
+                    }
+                    Button {
+                        showImportConfig = true
+                    } label: {
+                        Label("导入配置（粘贴）", systemImage: "square.and.arrow.down")
+                    }
+                    if let s = configStatus {
+                        Text(s).font(.footnote).foregroundColor(.secondary)
+                    }
+                } header: {
+                    Text("数据")
                 }
 
                 if onClearAll != nil {
