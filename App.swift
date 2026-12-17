@@ -271,6 +271,8 @@ final class AppSettings: ObservableObject {
     @Published var activeSSHID: UUID? { didSet { d.set(activeSSHID?.uuidString, forKey: "activeSSHServer") } }
     /// 是否允许 AI 用 ssh_exec 工具连当前服务器（默认关，用户打开才给）
     @Published var sshAIEnabled: Bool { didSet { d.set(sshAIEnabled, forKey: "sshAIEnabled") } }
+    /// 是否允许 AI 用 shell_exec 在本地Linux里执行命令（默认关）
+    @Published var linuxAIEnabled: Bool { didSet { d.set(linuxAIEnabled, forKey: "linuxAIEnabled") } }
 
     init() {
         systemPrompt = d.string(forKey: "systemPrompt") ?? ""
@@ -286,6 +288,7 @@ final class AppSettings: ObservableObject {
         memories = d.stringArray(forKey: "memories") ?? []
         memoryEnabled = d.object(forKey: "memoryEnabled") == nil ? true : d.bool(forKey: "memoryEnabled")
         sshAIEnabled = d.bool(forKey: "sshAIEnabled")
+        linuxAIEnabled = d.bool(forKey: "linuxAIEnabled")
         if let data = d.data(forKey: "sshServers"),
            let list = try? JSONDecoder().decode([SSHServer].self, from: data) {
             sshServers = list
@@ -460,6 +463,17 @@ final class AppSettings: ObservableObject {
     var sshPrompt: String {
         guard sshAvailableForAI, let s = activeSSHServer else { return "" }
         return "【SSH】你可以用 ssh_exec 工具在用户的服务器「\(s.name)」（\(s.username)@\(s.host):\(s.port)）上执行命令。只在用户的要求确实需要操作这台服务器时才用；危险操作（删文件、改系统设置、重启）先在回复里说明并等用户确认，不要自作主张。命令输出太长时自己加 head/tail/grep 截取。"
+    }
+
+    // MARK: 本地Linux
+
+    /// AI 能不能用本地Linux：开关打开且环境已安装
+    var linuxAvailableForAI: Bool { linuxAIEnabled && LinuxSandbox.shared.isInstalled }
+
+    /// 告诉模型有本地Linux可用
+    var linuxPrompt: String {
+        guard linuxAvailableForAI else { return "" }
+        return "【本地Linux】你可以用 shell_exec 工具在用户手机里的本地 Linux（Alpine）上执行命令：能 apk add 装软件（如 python3、git、curl），工作区在 /workspace（删环境也不丢，文件放这里），家目录 /root。只在用户的要求确实需要跑命令、装软件或处理文件时才用；危险操作（删文件、改系统设置）先在回复里说明并等用户确认。速度是模拟的、比真电脑慢，命令尽量一次做完、输出自己加 head/tail/grep 截取，装大软件可能要等一两分钟。"
     }
 
     // MARK: 服务商配置导入导出
@@ -2917,6 +2931,10 @@ streamTask = nil
             if !ssh.isEmpty {
                 history.append(["role": "system", "content": ssh])
             }
+            let linux = settings.linuxPrompt
+            if !linux.isEmpty {
+                history.append(["role": "system", "content": linux])
+            }
         }
         let sendMessages = store.conversations[idx].messages.filter {
             !($0.role == "assistant" && $0.content.isEmpty) && $0.videoFile == nil
@@ -3287,6 +3305,11 @@ enum AppTools {
                 "在用户的服务器「\(server.name)」上通过 SSH 执行一条命令，返回输出。只在用户要求操作这台服务器时用；危险操作先说明等用户确认。",
                 ["command": str("要执行的完整命令")], ["command"]))
         }
+        if settings.linuxAvailableForAI {
+            tools.append(tool("shell_exec",
+                "在用户手机里的本地 Linux（Alpine）上执行一条命令，返回输出。能 apk add 装软件，工作区 /workspace。只在用户要求跑命令、装软件或处理文件时用；危险操作先说明等用户确认。",
+                ["command": str("要执行的完整命令")], ["command"]))
+        }
         return tools
     }
 
@@ -3299,6 +3322,7 @@ enum AppTools {
         case "generate_image": return "生成图片"
         case "current_time": return "看当前时间"
         case "ssh_exec": return "SSH 执行命令"
+        case "shell_exec": return "本地Linux执行命令"
         default: return name
         }
     }
@@ -3371,6 +3395,18 @@ enum AppTools {
             } catch {
                 return "SSH 执行失败：" + friendlyError(error)
             }
+        case "shell_exec":
+            guard settings.linuxAvailableForAI else {
+                return "本地Linux没开：用户还没在设置里安装Linux环境或没打开「允许AI使用本地Linux」。如实告诉用户去设置 → 本地Linux 打开。"
+            }
+            let command = ((args["command"] as? String) ?? "").trimmed
+            guard !command.isEmpty else { return "命令是空的。" }
+            let r = await LinuxSandbox.shared.run(command: command, timeout: 180)
+            if r.timedOut {
+                return "命令跑了 180 秒还没完，已停掉。输出（可能不全）：\n" + String(r.output.prefix(4000))
+            }
+            let text = r.output.isEmpty ? "（命令执行完了，没有输出，退出码 \(r.exitCode)）" : r.output
+            return String(text.prefix(8000))
         case "current_time":
             let f = DateFormatter()
             f.dateFormat = "yyyy-MM-dd HH:mm EEEE"
@@ -4299,6 +4335,11 @@ struct HelpView: View {
                     Text("SSH 连服务器")
                 }
                 Section {
+                    Text("设置 → 本地Linux → 安装Linux环境，手机里就多一个 Alpine Linux，不用联网下载系统（已内置，首次点开解压几秒）。点「打开Linux终端」逐行敲命令，cd 切换目录会记住，常用命令有快捷按钮。装软件用 apk，比如 apk add python3 装 Python、apk add git 装 Git。文件建议放 /workspace，删掉Linux环境也不会丢；想重来就点「删除Linux环境」再重新安装（装过的软件会没）。想让 AI 帮你干活（比如「用 Python 算一下这个表」「把这个文件转个格式」），打开「允许AI使用本地Linux」，聊天里直接说就行；关掉后 AI 就碰不到它。速度是模拟出来的，比真电脑慢，装大软件、跑大程序要有点耐心；一条命令在终端里最多跑 60 秒，超时会停掉。")
+                } header: {
+                    Text("本地Linux")
+                }
+                Section {
                     Text("点输入框左边的 + ：发照片让 AI 看图；发视频会截取画面给 AI 看，自己发的视频点开能播放；发文件可以读文本、PDF、Word、Excel、PPT 里的文字。想要文件直接打字说「给我一个 Excel」「生成一个 Word 文档」，App 会把内容打包成真文件发给你，点文件卡片就能分享保存。复杂任务它会自己一步步做：打开链接、下载文件、整理成 Excel 一气呵成，步骤不在聊天里刷屏，只给你结果（模型不支持工具时自动退回普通聊天；云电脑本地慢速模型会自动少带历史、链接先抓，只跑一轮，免得等太久）。")
                 } header: {
                     Text("发图片、视频、文件")
@@ -4337,6 +4378,11 @@ struct HelpView: View {
                     Text("App 会把错误说成人话：sk 不对、余额不足、地址或模型名写错、太频繁、服务器忙、网络断开（开了代理时先关代理或把接口域名设直连试试）。")
                 } header: {
                     Text("报错怎么办")
+                }
+                Section {
+                    Text("本 App 以 GPLv3 开源，源码在 github.com/jiajiaxiang2691/jijian-ai。本地Linux 用的是 iSH-ARM64（GPLv3，github.com/OpenMinis/ish-arm64）和 Alpine Linux；SSH 用 Citadel（MIT），解压用 ZIPFoundation（MIT）。完整清单见仓库里的 THIRD_PARTY_LICENSES.md。")
+                } header: {
+                    Text("开源协议")
                 }
                 Section {
                     Text("设置 → 关于：点「反馈」提交问题，写清怎么复现；点「分享」把下载链接发给朋友。")
@@ -4529,6 +4575,8 @@ struct SettingsView: View {
                 } footer: {
                     Text("点一台服务器选为当前服务器，左滑删除。打开「允许AI使用SSH」后，聊天时 AI 能在当前服务器上执行命令（危险操作会先问你）；关掉就只有你自己能用终端。密码只存在这台手机的钥匙串里，不进导出配置。")
                 }
+
+                LinuxSettingsSection(aiEnabled: $settings.linuxAIEnabled)
 
                 Section {
                     TextField("模型名，比如 gpt-4o-mini", text: $settings.model)

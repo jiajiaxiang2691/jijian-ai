@@ -12,8 +12,11 @@ android {
         applicationId = "com.jiajiaxiang.skchat"
         minSdk = 26
         targetSdk = 35
-        versionCode = 83
-        versionName = "1.7.1"
+        versionCode = 84
+        versionName = "1.8.0"
+        ndk {
+            abiFilters += "arm64-v8a"
+        }
     }
 
     signingConfigs {
@@ -47,6 +50,10 @@ android {
     }
 
     packaging {
+        jniLibs {
+            // 本地Linux的proot要从nativeLibraryDir直接执行，必须解压出来（W^X）
+            useLegacyPackaging = true
+        }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
