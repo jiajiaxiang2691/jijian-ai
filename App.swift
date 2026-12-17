@@ -3297,21 +3297,6 @@ enum AppTools {
         case "download_lanzou": return "下载蓝奏云文件"
         case "generate_file": return "生成文件 \((args["filename"] as? String) ?? "").\((args["kind"] as? String) ?? "")"
         case "generate_image": return "生成图片"
-        case "ssh_exec":
-            guard settings.sshAvailableForAI, let server = settings.activeSSHServer else {
-                return "SSH 没开：用户还没在设置里打开「允许AI使用SSH」或没选服务器。如实告诉用户去设置 → SSH 打开。"
-            }
-            let command = ((args["command"] as? String) ?? "").trimmed
-            guard !command.isEmpty else { return "命令是空的。" }
-            do {
-                let out = try await SSHRunner.oneShot(server: server,
-                                                      password: settings.sshPassword(for: server),
-                                                      command: command)
-                let text = out.isEmpty ? "（命令执行完了，没有输出）" : out
-                return String(text.prefix(8000))
-            } catch {
-                return "SSH 执行失败：" + friendlyError(error)
-            }
         case "current_time": return "看当前时间"
         case "ssh_exec": return "SSH 执行命令"
         default: return name
@@ -3371,6 +3356,21 @@ enum AppTools {
                 return "图片已生成并发出（免费图源）。"
             }
             return "图片没生成出来，如实告诉用户。"
+        case "ssh_exec":
+            guard settings.sshAvailableForAI, let server = settings.activeSSHServer else {
+                return "SSH 没开：用户还没在设置里打开「允许AI使用SSH」或没选服务器。如实告诉用户去设置 → SSH 打开。"
+            }
+            let command = ((args["command"] as? String) ?? "").trimmed
+            guard !command.isEmpty else { return "命令是空的。" }
+            do {
+                let out = try await SSHRunner.oneShot(server: server,
+                                                      password: settings.sshPassword(for: server),
+                                                      command: command)
+                let text = out.isEmpty ? "（命令执行完了，没有输出）" : out
+                return String(text.prefix(8000))
+            } catch {
+                return "SSH 执行失败：" + friendlyError(error)
+            }
         case "current_time":
             let f = DateFormatter()
             f.dateFormat = "yyyy-MM-dd HH:mm EEEE"
