@@ -6,6 +6,10 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
+packages:
+  Citadel:
+    url: https://github.com/orlandos-nl/Citadel
+    exactVersion: 0.11.1
 targets:
   SKChat:
     type: application
@@ -13,12 +17,15 @@ targets:
     sources:
       - Sources
       - Resources
+    dependencies:
+      - package: Citadel
+        product: Citadel
     info:
       path: Sources/Info.plist
       properties:
         CFBundleDisplayName: 极简AI
-        CFBundleShortVersionString: "1.7.0"
-        CFBundleVersion: "82"
+        CFBundleShortVersionString: "1.7.1"
+        CFBundleVersion: "83"
         UILaunchScreen: {}
         UIApplicationSupportsIndirectInputEvents: true
         UISupportedInterfaceOrientations:

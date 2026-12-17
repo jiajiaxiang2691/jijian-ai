@@ -166,6 +166,10 @@ import java.net.UnknownHostException
 import java.util.Locale
 import java.util.UUID
 import javax.net.ssl.SSLException
+import com.jcraft.jsch.ChannelExec
+import com.jcraft.jsch.JSch
+import com.jcraft.jsch.JSchException
+import com.jcraft.jsch.Session as JschSession
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -261,6 +265,15 @@ AssistantPreset("builtin-teacher", "学习导师", "你是一名耐心的学习�
 AssistantPreset("builtin-life", "生活助手", "你是一名贴心的生活助手。回答日常问题给具体可执行的建议，步骤说清、花费和时间尽量估准，不说空话。", true)
 )
 
+// SSH 服务器：密码单独存 prefs（sshpass-<id>），不进导出配置
+data class SSHServer(
+val id: String = UUID.randomUUID().toString(),
+var name: String,
+var host: String,
+var port: Int = 22,
+var user: String
+)
+
 val PRESETS = listOf(
 "OpenAI" to "https://api.openai.com/v1",
 "DeepSeek" to "https://api.deepseek.com/v1",
@@ -288,6 +301,9 @@ var reasoningEffort by mutableStateOf("auto")
 var customPresets by mutableStateOf<List<AssistantPreset>>(emptyList())
 var memories by mutableStateOf<List<String>>(emptyList())
 var memoryEnabled by mutableStateOf(false)
+var sshServers by mutableStateOf<List<SSHServer>>(emptyList())
+var activeSSHID by mutableStateOf<String?>(null)
+var sshAIEnabled by mutableStateOf(false)
 
 init {
 systemPrompt = prefs.getString("systemPrompt", "")?: ""
@@ -306,6 +322,20 @@ if (n.isEmpty() || pr.isEmpty()) null
 else AssistantPreset(o.optString("id", UUID.randomUUID().toString()), n, pr, false)
 }
 } catch (e: Exception) { emptyList()}
+sshAIEnabled = prefs.getBoolean("sshAIEnabled", false)
+activeSSHID = prefs.getString("sshActive", null)
+sshServers = try {
+val arr = JSONArray(prefs.getString("sshServers", "[]")?: "[]")
+(0 until arr.length()).mapNotNull { i ->
+val o = arr.optJSONObject(i)?: return@mapNotNull null
+val host = o.optString("host"); val user = o.optString("user")
+if (host.isEmpty() || user.isEmpty()) null
+else SSHServer(o.optString("id", UUID.randomUUID().toString()),
+o.optString("name").ifEmpty { host }, host,
+o.optInt("port", 22).coerceIn(1, 65535), user)
+}
+} catch (e: Exception) { emptyList()}
+if (sshServers.none { it.id == activeSSHID}) activeSSHID = sshServers.firstOrNull()?.id
 videoProviderID = prefs.getString("videoProvider", null)
 imageProviderID = prefs.getString("imageProvider", null)
 activeID = prefs.getString("activeProvider", null)
@@ -394,6 +424,54 @@ return true
 fun deleteMemory(text: String) {
 memories = memories.filter { it!= text}
 prefs.edit().putString("memories", JSONArray(memories).toString()).apply()
+}
+
+// SSH 服务器管理（密码只存本机 prefs，不进导出配置）
+val activeSSH: SSHServer? get() = sshServers.firstOrNull { it.id == activeSSHID}
+
+fun sshPassword(server: SSHServer): String = prefs.getString("sshpass-${server.id}", "")?: ""
+
+fun updateActiveSSH(id: String?) {
+activeSSHID = id
+prefs.edit().putString("sshActive", id).apply()
+}
+
+fun updateSSHAIEnabled(v: Boolean) {
+sshAIEnabled = v
+prefs.edit().putBoolean("sshAIEnabled", v).apply()
+}
+
+private fun persistSSHServers() {
+val arr = JSONArray()
+for (sv in sshServers) arr.put(JSONObject().put("id", sv.id).put("name", sv.name)
+.put("host", sv.host).put("port", sv.port).put("user", sv.user))
+prefs.edit().putString("sshServers", arr.toString()).apply()
+}
+
+fun addSSHServer(name: String, host: String, port: Int, user: String, password: String): SSHServer {
+val sv = SSHServer(name = name.ifEmpty { host }, host = host,
+port = port.coerceIn(1, 65535), user = user)
+sshServers = sshServers + sv
+prefs.edit().putString("sshpass-${sv.id}", password).apply()
+persistSSHServers()
+updateActiveSSH(sv.id)
+return sv
+}
+
+fun updateSSHServer(server: SSHServer, name: String, host: String, port: Int, user: String, password: String) {
+sshServers = sshServers.map {
+if (it.id == server.id) it.copy(name = name.ifEmpty { host }, host = host,
+port = port.coerceIn(1, 65535), user = user) else it
+}
+prefs.edit().putString("sshpass-${server.id}", password).apply()
+persistSSHServers()
+}
+
+fun deleteSSHServer(server: SSHServer) {
+sshServers = sshServers.filter { it.id != server.id }
+prefs.edit().remove("sshpass-${server.id}").apply()
+persistSSHServers()
+if (activeSSHID == server.id) updateActiveSSH(sshServers.firstOrNull()?.id)
 }
 
 // 全局系统提示词最高优先级，助手预设和长期记忆叠加在下面
@@ -1532,9 +1610,122 @@ fun TypingDots() {
 /// 生成文件：模型只负责出内容（CSV 或正文），App 在本地打包成 xlsx/docx/csv/txt 真文件
 data class ToolCall(var id: String, var name: String, var arguments: String)
 
+// SSH 连接：逐行 exec，每条命令一个 channel，60 秒超时
+class SSHConnection(private val server: SSHServer, private val password: String) {
+private var session: JschSession? = null
+val isConnected: Boolean get() = session?.isConnected == true
+
+fun connect() {
+val jsch = JSch()
+val sess = jsch.getSession(server.user, server.host, server.port)
+sess.setPassword(password)
+sess.setConfig("StrictHostKeyChecking", "no")
+sess.connect(15000)
+session = sess
+}
+
+fun exec(command: String): String {
+val sess = session
+if (sess == null || !sess.isConnected) connect()
+val channel = session!!.openChannel("exec") as ChannelExec
+channel.setCommand(command)
+val out = channel.inputStream
+val err = channel.errStream
+channel.connect(10000)
+val outBuf = ByteArrayOutputStream()
+val errBuf = ByteArrayOutputStream()
+val buf = ByteArray(8192)
+val deadline = System.currentTimeMillis() + 60000
+try {
+while (true) {
+var readAny = false
+while (out.available() > 0) {
+val n = out.read(buf, 0, min(buf.size, out.available()))
+if (n > 0) { outBuf.write(buf, 0, n); readAny = true }
+}
+while (err.available() > 0) {
+val n = err.read(buf, 0, min(buf.size, err.available()))
+if (n > 0) { errBuf.write(buf, 0, n); readAny = true }
+}
+if (channel.isClosed) {
+while (out.available() > 0) {
+val n = out.read(buf, 0, min(buf.size, out.available()))
+if (n > 0) outBuf.write(buf, 0, n)
+}
+while (err.available() > 0) {
+val n = err.read(buf, 0, min(buf.size, err.available()))
+if (n > 0) errBuf.write(buf, 0, n)
+}
+break
+}
+if (System.currentTimeMillis() > deadline) {
+channel.disconnect()
+throw RuntimeException("命令跑了 60 秒还没完，已断开。长命令请放到后台跑（比如 nohup ... &），再查结果。")
+}
+if (!readAny) Thread.sleep(50)
+}
+} finally {
+try { channel.disconnect() } catch (e: Exception) {}
+}
+val stdout = outBuf.toString("UTF-8")
+val stderr = errBuf.toString("UTF-8")
+val exit = channel.exitStatus
+val sb = StringBuilder()
+if (stdout.isNotEmpty()) sb.append(stdout)
+if (stderr.isNotEmpty()) {
+if (sb.isNotEmpty() && !sb.endsWith("\n")) sb.append("\n")
+sb.append(stderr)
+}
+if (sb.isEmpty()) sb.append("（命令执行完了，没有输出）")
+if (exit != 0 && exit != -1) sb.append("\n[退出码 $exit]")
+return sb.toString()
+}
+
+fun disconnect() {
+try { session?.disconnect() } catch (e: Exception) {}
+session = null
+}
+}
+
+fun friendlySSHError(e: Exception): String {
+val msg = (e.message ?: "").lowercase()
+return when {
+e is UnknownHostException || msg.contains("unknownhost") || msg.contains("no such host") ->
+"地址不对或解析不了，检查服务器地址填对没有。"
+msg.contains("auth fail") || msg.contains("authentication") || msg.contains("permission denied") ->
+"用户名或密码不对，检查一下再试。"
+msg.contains("connection refused") ->
+"连不上：端口不对，或服务器上 SSH 服务没开。"
+msg.contains("timeout") || msg.contains("timed out") || e is SocketTimeoutException ->
+"连接超时：地址/端口可能不对，或服务器没开机、防火墙拦了。"
+msg.contains("connection reset") || msg.contains("broken pipe") || msg.contains("session is down") ->
+"连接断了，点重新连接再试。"
+e is JSchException -> "SSH 出错了：" + (e.message ?: "连不上")
+else -> e.message ?: "SSH 连不上，检查地址、端口、用户名和密码。"
+}
+}
+
 /// App 工具：模型在聊天里能自己调用的能力，执行结果喂回模型继续下一步
 object AppTools {
-    fun definitions(): JSONArray {
+    fun definitions(store: Store? = null): JSONArray {
+        fun tool(name: String, desc: String, props: JSONObject, required: List<String>): JSONObject {
+            val params = JSONObject().put("type", "object").put("properties", props)
+                .put("required", JSONArray(required))
+            return JSONObject().put("type", "function")
+                .put("function", JSONObject().put("name", name).put("description", desc).put("parameters", params))
+        }
+        fun str(desc: String) = JSONObject().put("type", "string").put("description", desc)
+        val arr = definitionsBase()
+        val ssh = store?.activeSSH
+        if (store != null && store.sshAIEnabled && ssh != null) {
+            arr.put(tool("ssh_exec",
+                "在用户服务器「${ssh.name}」上通过 SSH 执行一条命令，返回输出。只在用户要求操作服务器/云电脑、查服务器状态、跑脚本时用；普通聊天不要用。命令一条一行，长命令放后台跑再查结果。删文件、改配置等危险操作先在回复里说明再执行。",
+                JSONObject().put("command", str("要执行的命令")), listOf("command")))
+        }
+        return arr
+    }
+
+    private fun definitionsBase(): JSONArray {
         fun tool(name: String, desc: String, props: JSONObject, required: List<String>): JSONObject {
             val params = JSONObject().put("type", "object").put("properties", props)
                 .put("required", JSONArray(required))
@@ -1564,6 +1755,7 @@ object AppTools {
             "generate_file" -> "生成文件 ${args.optString("filename")}.${args.optString("kind")}"
             "generate_image" -> "生成图片"
             "current_time" -> "看当前时间"
+            "ssh_exec" -> "在服务器上执行命令"
             else -> name
         }
     }
@@ -1623,6 +1815,26 @@ object AppTools {
             "current_time" -> {
                 val f = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm EEEE", java.util.Locale.CHINA)
                 f.format(java.util.Date())
+            }
+            "ssh_exec" -> {
+                val server = store.activeSSH
+                val command = args.optString("command").trimmed()
+                when {
+                    !store.sshAIEnabled || server == null ->
+                        "SSH 没开启或没选服务器，如实告诉用户去设置 → SSH 里添加服务器并打开「允许AI使用SSH」。"
+                    command.isEmpty() -> "命令是空的，没执行。"
+                    else -> withContext(Dispatchers.IO) {
+                        val conn = SSHConnection(server, store.sshPassword(server))
+                        try {
+                            conn.connect()
+                            conn.exec(command).take(8000)
+                        } catch (e: Exception) {
+                            "SSH 执行失败：" + friendlySSHError(e)
+                        } finally {
+                            conn.disconnect()
+                        }
+                    }
+                }
             }
             else -> "没有这个工具。"
         }
@@ -2752,6 +2964,7 @@ val HELP_SECTIONS = listOf(
     "配置导入导出" to "设置 → 配置导入导出：点「导出配置」把所有服务商（名字、sk、接口地址、模型）复制成一段文本，换手机或和苹果版之间粘贴「导入配置」就能恢复，同名服务商会覆盖更新。导出文本里含 sk，不要发给别人。",
     "助手预设" to "主页和新对话页可以点选助手：翻译官、写作助手、编程助手、文案策划、学习导师、生活助手，选了就按它的身份开新对话。也能在设置 → 助手预设里自己新增、删除。全局系统提示词仍然最高优先级，叠加在预设之上。",
     "长期记忆" to "设置 → 长期记忆打开后，可以手动添加、删除要记住的事；聊天里直接说「记住：我不吃香菜」也会自动存。开启时每轮都会带上，AI 回答会自然用上。关掉开关就不带了，存的内容还在。",
+    "SSH" to "设置 → SSH：添加服务器，填名字、地址、端口（默认 22）、用户名和密码，点一套设为当前服务器。点「打开SSH终端」可以自己逐行输命令看输出。打开「允许AI使用SSH」后，聊天里让 AI 查服务器状态、跑命令，它会自己连上去执行；关掉开关 AI 就用不了。密码只保存在本机，不会进导出配置。例子：连云电脑填它的地址和登录用户名密码；连自己的服务器填服务器 IP 或域名。连不上先检查地址、端口、用户名密码对不对，机器开没开机。",
     "朗读与语音输入" to "长按 AI 的回复点「朗读」可以听它读出来，再长按点「停止朗读」停下。输入框旁边的麦克风按钮是语音输入，第一次用要给麦克风权限，说完自动变成文字，检查一下再发送。",
     "反馈与分享" to "设置 → 关于：点「反馈」提交问题，写清怎么复现；点「分享」把下载链接发给朋友。"
 )
@@ -2865,8 +3078,11 @@ history.put(p)
 }
 if (!slowLocal) run {
 val withTools = JSONArray()
+val sshNote = if (store.sshAIEnabled && store.activeSSH != null)
+"你还有 ssh_exec 工具，可以在用户服务器「${store.activeSSH!!.name}」上执行命令。用户让你操作服务器/云电脑、查状态、跑脚本时用它；普通聊天不要用。危险操作（删文件、改配置、重启服务）先说明再执行，执行完把关键输出如实汇报，不要编造结果。"
+else ""
 withTools.put(JSONObject().put("role", "system")
-.put("content", "你可以使用工具完成任务：打开链接、下载蓝奏云文件、生成 Excel/Word 等文件、生成图片。只在用户的要求确实需要时才用工具（比如给了链接、要文件、要查东西）；普通聊天、简单问题直接回答，不要自己去搜、不要打开用户没给的链接。需要时一步步做完再给最终答案；不要说你打不开链接、做不了文件。"))
+.put("content", "你可以使用工具完成任务：打开链接、下载蓝奏云文件、生成 Excel/Word 等文件、生成图片。只在用户的要求确实需要时才用工具（比如给了链接、要文件、要查东西）；普通聊天、简单问题直接回答，不要自己去搜、不要打开用户没给的链接。需要时一步步做完再给最终答案；不要说你打不开链接、做不了文件。" + sshNote))
 for (i in 0 until history.length()) withTools.put(history.get(i))
 while (history.length() > 0) history.remove(0)
 for (i in 0 until withTools.length()) history.put(withTools.get(i))
@@ -2972,7 +3188,7 @@ round += 1
 var calls: List<ToolCall> = emptyList()
 val roundText = StringBuilder()
 try {
-client.stream(model, history, effort, if (useTools) AppTools.definitions() else null) { ev ->
+client.stream(model, history, effort, if (useTools) AppTools.definitions(store) else null) { ev ->
 when (ev) {
 is StreamEvent.Content -> { synchronized(lock) { pendingContent += ev.s }; roundText.append(ev.s) }
 is StreamEvent.Reasoning -> synchronized(lock) { pendingReasoning += ev.s }
@@ -4506,6 +4722,213 @@ fun ModelPickerDialog(models: List<String>, selected: String, onPick: (String) -
 }
 
 @Composable
+fun SSHEditDialog(store: Store, server: SSHServer?, onDismiss: () -> Unit, onSaved: () -> Unit) {
+    var name by remember { mutableStateOf(server?.name ?: "") }
+    var host by remember { mutableStateOf(server?.host ?: "") }
+    var port by remember { mutableStateOf((server?.port ?: 22).toString()) }
+    var user by remember { mutableStateOf(server?.user ?: "") }
+    var password by remember { mutableStateOf(server?.let { store.sshPassword(it) } ?: "") }
+    var showPassword by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        AppBackdrop {
+            Column(Modifier.fillMaxSize()) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("取消", color = Color(0xFF007AFF), fontSize = 16.sp,
+                        modifier = Modifier.clickable { onDismiss() }.padding(4.dp))
+                    Text(
+                        if (server == null) "添加服务器" else "编辑服务器",
+                        fontSize = 17.sp, fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f),
+                        textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                    )
+                    Text("保存", color = Color(0xFF007AFF), fontSize = 16.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.clickable {
+                            val portNum = port.trimmed().toIntOrNull()
+                            when {
+                                host.trimmed().isEmpty() -> error = "地址还没填。"
+                                user.trimmed().isEmpty() -> error = "用户名还没填。"
+                                portNum == null || portNum !in 1..65535 -> error = "端口不对，填 1 到 65535 的数字，默认 22。"
+                                else -> {
+                                    if (server != null) {
+                                        store.updateSSHServer(server, name.trimmed(), host.trimmed(), portNum, user.trimmed(), password)
+                                    } else {
+                                        store.addSSHServer(name.trimmed(), host.trimmed(), portNum, user.trimmed(), password)
+                                    }
+                                    onSaved()
+                                    onDismiss()
+                                }
+                            }
+                        }.padding(4.dp))
+                }
+                Column(
+                    Modifier.fillMaxSize().verticalScroll(rememberScrollState())
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(18.dp)
+                ) {
+                    SectionCard("名字") {
+                        PlainField(name, { name = it }, "给这台起个名字，比如 云电脑")
+                    }
+                    SectionCard("地址") {
+                        PlainField(host, { host = it }, "服务器 IP 或域名")
+                    }
+                    SectionCard("端口") {
+                        PlainField(port, { port = it }, "22")
+                    }
+                    SectionCard("用户名") {
+                        PlainField(user, { user = it }, "登录用户名，比如 root 或 Admin")
+                    }
+                    SectionCard("密码", footer = "密码只保存在本机，不会进导出配置。") {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box(Modifier.weight(1f)) {
+                                PlainField(password, { password = it }, "登录密码", password = !showPassword)
+                            }
+                            Text(
+                                if (showPassword) "◉" else "◎",
+                                color = Color(0xFF007AFF), fontSize = 18.sp,
+                                modifier = Modifier.clickable { showPassword = !showPassword }
+                                    .padding(horizontal = 8.dp)
+                            )
+                        }
+                    }
+                    error?.let { Text(it, color = Color.Red, fontSize = 14.sp) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun SSHTerminalDialog(store: Store, server: SSHServer, onDismiss: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    val conn = remember(server.id) { SSHConnection(server, store.sshPassword(server)) }
+    var output by remember { mutableStateOf("") }
+    var input by remember { mutableStateOf("") }
+    var connected by remember { mutableStateOf(false) }
+    var busy by remember { mutableStateOf(false) }
+    var status by remember { mutableStateOf("连接中…") }
+    val scrollState = rememberScrollState()
+
+    fun append(text: String) {
+        output += if (output.isEmpty() || output.endsWith("\n")) text else "\n" + text
+        if (!output.endsWith("\n")) output += "\n"
+    }
+
+    fun connect() {
+        if (busy) return
+        busy = true
+        status = "连接中…"
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) { conn.connect() }
+                connected = true
+                status = "已连接 ${server.name}"
+                append("已连接到 ${server.user}@${server.host}:${server.port}，输入命令回车执行。")
+            } catch (e: Exception) {
+                connected = false
+                status = "没连上"
+                append("没连上：" + friendlySSHError(e))
+            }
+            busy = false
+        }
+    }
+
+    fun runCommand() {
+        val cmd = input.trimmed()
+        if (cmd.isEmpty() || busy) return
+        input = ""
+        append("$ " + cmd)
+        busy = true
+        status = "执行中…"
+        scope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) { conn.exec(cmd) }
+                connected = conn.isConnected
+                append(result)
+                status = if (connected) "已连接 ${server.name}" else "已断开"
+            } catch (e: Exception) {
+                connected = conn.isConnected
+                append(friendlySSHError(e))
+                status = if (connected) "已连接 ${server.name}" else "已断开"
+            }
+            busy = false
+        }
+    }
+
+    LaunchedEffect(server.id) { connect() }
+    DisposableEffect(server.id) {
+        onDispose { Thread { conn.disconnect() }.start() }
+    }
+    LaunchedEffect(output) {
+        if (scrollState.maxValue != Int.MAX_VALUE) {
+            scrollState.animateScrollTo(scrollState.maxValue)
+        }
+    }
+
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        AppBackdrop {
+            Column(Modifier.fillMaxSize().imePadding()) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("‹", fontSize = 30.sp, color = Color(0xFF007AFF),
+                        modifier = Modifier.clickable { onDismiss() }.padding(horizontal = 6.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text("SSH 终端", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                        Text(status, fontSize = 12.sp, color = Color.Gray)
+                    }
+                    if (connected) {
+                        TextButton(onClick = {
+                            scope.launch {
+                                withContext(Dispatchers.IO) { conn.disconnect() }
+                                connected = false
+                                status = "已断开"
+                                append("已断开连接。")
+                            }
+                        }) { Text("断开", color = Color.Red) }
+                    } else {
+                        TextButton(enabled = !busy, onClick = { connect() }) {
+                            Text("重新连接", color = Color(0xFF007AFF))
+                        }
+                    }
+                }
+                Box(
+                    Modifier.weight(1f).fillMaxWidth().padding(horizontal = 14.dp)
+                        .glass(16).padding(12.dp)
+                ) {
+                    SelectionContainer {
+                        Text(
+                            output.ifEmpty { "连接中…" },
+                            fontSize = 13.sp,
+                            fontFamily = FontFamily.Monospace,
+                            modifier = Modifier.fillMaxSize().verticalScroll(scrollState)
+                        )
+                    }
+                }
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(Modifier.weight(1f)) {
+                        PlainField(input, { input = it }, "输入命令，比如 ls")
+                    }
+                    if (busy) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                    TextButton(enabled = !busy && input.trimmed().isNotEmpty(), onClick = { runCommand() }) {
+                        Text("执行", color = Color(0xFF007AFF), fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 fun SettingsScreen(store: Store, onDone: () -> Unit) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -4528,6 +4951,10 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
     var importError by remember { mutableStateOf<String?>(null) }
     var showAddPreset by remember { mutableStateOf(false) }
     var newMemory by remember { mutableStateOf("") }
+    var editingSSH by remember { mutableStateOf<SSHServer?>(null) }
+    var addingSSH by remember { mutableStateOf(false) }
+    var deletingSSH by remember { mutableStateOf<SSHServer?>(null) }
+    var showSSHTerminal by remember { mutableStateOf(false) }
 
     val effortLabels = listOf(
         "auto" to "自动（模型默认）",
@@ -4806,6 +5233,67 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 }
             }
 
+            SectionCard("SSH", footer = "密码只保存在本机，不会进导出配置。打开开关后，AI 才能在聊天里用 SSH 操作当前服务器。") {
+                if (store.sshServers.isEmpty()) {
+                    Text("还没添加服务器。添加后可以打开终端自己输命令，也能让 AI 连上去干活。",
+                        fontSize = 14.sp, color = Color.Gray)
+                }
+                for (sv in store.sshServers) {
+                    Row(
+                        Modifier.fillMaxWidth()
+                            .clickable { store.updateActiveSSH(sv.id) }
+                            .padding(vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            if (sv.id == store.activeSSHID) "✓" else "○",
+                            color = if (sv.id == store.activeSSHID) Color(0xFF007AFF) else Color.Gray,
+                            fontSize = 18.sp
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(sv.name, fontSize = 16.sp)
+                            Text(
+                                "${sv.user}@${sv.host}:${sv.port}",
+                                fontSize = 12.sp, color = Color.Gray,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Text(
+                            "✎", color = Color(0xFF007AFF), fontSize = 17.sp,
+                            modifier = Modifier.clickable { editingSSH = sv }
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                        Text(
+                            "✕", fontSize = 15.sp, color = Color.Red,
+                            modifier = Modifier.clickable { deletingSSH = sv }
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+                Text(
+                    "⊕ 添加服务器", fontSize = 16.sp, color = Color(0xFF007AFF),
+                    modifier = Modifier.fillMaxWidth()
+                        .clickable { addingSSH = true }
+                        .padding(vertical = 8.dp)
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("允许AI使用SSH", modifier = Modifier.weight(1f))
+                    Switch(
+                        checked = store.sshAIEnabled,
+                        onCheckedChange = { store.updateSSHAIEnabled(it) }
+                    )
+                }
+                TextButton(onClick = {
+                    if (store.activeSSH == null) {
+                        status = "先添加一台 SSH 服务器"
+                        Toast.makeText(ctx, "先添加一台 SSH 服务器", Toast.LENGTH_SHORT).show()
+                    } else {
+                        showSSHTerminal = true
+                    }
+                }) { Text("打开SSH终端", color = Color(0xFF007AFF)) }
+            }
+
             SectionCard("") {
                 Text(
                     "清空所有对话", color = Color.Red, fontSize = 16.sp,
@@ -4841,13 +5329,40 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 TextButton(onClick = { showHelp = true }) { Text("▤  说明", color = Color(0xFF007AFF)) }
                 Row(Modifier.fillMaxWidth()) {
                     Text("版本", modifier = Modifier.weight(1f))
-                    Text("1.7.0", color = Color.Gray)
+                    Text("1.7.1", color = Color.Gray)
                 }
             }
             Spacer(Modifier.height(24.dp))
         }
     }
 
+    if (addingSSH) {
+        SSHEditDialog(store, null, onDismiss = { addingSSH = false }) { status = null }
+    }
+    editingSSH?.let { sv ->
+        SSHEditDialog(store, sv, onDismiss = { editingSSH = null }) { status = null }
+    }
+    deletingSSH?.let { sv ->
+        AlertDialog(
+            onDismissRequest = { deletingSSH = null },
+            title = { Text("删除服务器") },
+            text = { Text("确定删除「${sv.name}」吗？保存的密码也会一起删掉。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    store.deleteSSHServer(sv)
+                    deletingSSH = null
+                }) { Text("删除", color = Color.Red) }
+            },
+            dismissButton = {
+                TextButton(onClick = { deletingSSH = null }) { Text("取消") }
+            }
+        )
+    }
+    if (showSSHTerminal) {
+        store.activeSSH?.let { sv ->
+            SSHTerminalDialog(store, sv) { showSSHTerminal = false }
+        }
+    }
     if (showHelp) {
         Dialog(onDismissRequest = { showHelp = false },
             properties = DialogProperties(usePlatformDefaultWidth = false)) {

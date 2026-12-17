@@ -10,6 +10,7 @@ import Compression
 import AVKit
 import Photos
 import Speech
+import Citadel
 
 // MARK: - Liquid Glass styling
 
@@ -188,6 +189,15 @@ struct AssistantPreset: Identifiable, Codable, Equatable {
     ]
 }
 
+/// SSH 服务器（密码不存这里，存钥匙串，也不进导出配置）
+struct SSHServer: Identifiable, Codable, Equatable {
+    var id = UUID()
+    var name: String
+    var host: String
+    var port: Int = 22
+    var username: String
+}
+
 // MARK: - Keychain
 
 enum Keychain {
@@ -254,6 +264,13 @@ final class AppSettings: ObservableObject {
     /// 长期记忆（只存本地）
     @Published var memories: [String] = [] { didSet { d.set(memories, forKey: "memories") } }
     @Published var memoryEnabled: Bool { didSet { d.set(memoryEnabled, forKey: "memoryEnabled") } }
+    /// SSH 服务器列表（密码在钥匙串，键 ssh-服务器id）
+    @Published var sshServers: [SSHServer] = [] {
+        didSet { if let data = try? JSONEncoder().encode(sshServers) { d.set(data, forKey: "sshServers") } }
+    }
+    @Published var activeSSHID: UUID? { didSet { d.set(activeSSHID?.uuidString, forKey: "activeSSHServer") } }
+    /// 是否允许 AI 用 ssh_exec 工具连当前服务器（默认关，用户打开才给）
+    @Published var sshAIEnabled: Bool { didSet { d.set(sshAIEnabled, forKey: "sshAIEnabled") } }
 
     init() {
         systemPrompt = d.string(forKey: "systemPrompt") ?? ""
@@ -268,6 +285,13 @@ final class AppSettings: ObservableObject {
         }
         memories = d.stringArray(forKey: "memories") ?? []
         memoryEnabled = d.object(forKey: "memoryEnabled") == nil ? true : d.bool(forKey: "memoryEnabled")
+        sshAIEnabled = d.bool(forKey: "sshAIEnabled")
+        if let data = d.data(forKey: "sshServers"),
+           let list = try? JSONDecoder().decode([SSHServer].self, from: data) {
+            sshServers = list
+        }
+        activeSSHID = d.string(forKey: "activeSSHServer").flatMap(UUID.init(uuidString:))
+            ?? sshServers.first?.id
         if let data = d.data(forKey: "providers"),
            let list = try? JSONDecoder().decode([Provider].self, from: data), !list.isEmpty {
             providers = list
@@ -400,6 +424,42 @@ final class AppSettings: ObservableObject {
         guard memoryEnabled, !memories.isEmpty else { return "" }
         let lines = memories.suffix(50).map { "- \($0)" }.joined(separator: "\n")
         return "【长期记忆：下面是用户让你记住的事，回答时参考；和最高优先级指令冲突时，以最高优先级指令为准】\n\(lines)"
+    }
+
+    // MARK: SSH 服务器
+
+    var activeSSHServer: SSHServer? {
+        sshServers.first { $0.id == activeSSHID } ?? sshServers.first
+    }
+
+    func sshPassword(for server: SSHServer) -> String {
+        Keychain.get("ssh-\(server.id.uuidString)") ?? ""
+    }
+
+    func saveSSHServer(_ server: SSHServer, password: String) {
+        if let i = sshServers.firstIndex(where: { $0.id == server.id }) {
+            sshServers[i] = server
+        } else {
+            sshServers.append(server)
+        }
+        Keychain.set(password, for: "ssh-\(server.id.uuidString)")
+        if activeSSHID == nil { activeSSHID = server.id }
+        objectWillChange.send()
+    }
+
+    func deleteSSHServer(_ server: SSHServer) {
+        Keychain.set("", for: "ssh-\(server.id.uuidString)")
+        sshServers.removeAll { $0.id == server.id }
+        if activeSSHID == server.id { activeSSHID = sshServers.first?.id }
+    }
+
+    /// AI 能不能用 SSH：开关打开且选了当前服务器
+    var sshAvailableForAI: Bool { sshAIEnabled && activeSSHServer != nil }
+
+    /// 告诉模型有 SSH 可用（不含密码）
+    var sshPrompt: String {
+        guard sshAvailableForAI, let s = activeSSHServer else { return "" }
+        return "【SSH】你可以用 ssh_exec 工具在用户的服务器「\(s.name)」（\(s.username)@\(s.host):\(s.port)）上执行命令。只在用户的要求确实需要操作这台服务器时才用；危险操作（删文件、改系统设置、重启）先在回复里说明并等用户确认，不要自作主张。命令输出太长时自己加 head/tail/grep 截取。"
     }
 
     // MARK: 服务商配置导入导出
@@ -2852,6 +2912,12 @@ streamTask = nil
         if !mem.isEmpty {
             history.append(["role": "system", "content": mem])
         }
+        if !slowLocal {
+            let ssh = settings.sshPrompt
+            if !ssh.isEmpty {
+                history.append(["role": "system", "content": ssh])
+            }
+        }
         let sendMessages = store.conversations[idx].messages.filter {
             !($0.role == "assistant" && $0.content.isEmpty) && $0.videoFile == nil
         }
@@ -2994,7 +3060,7 @@ streamTask = nil
                     do {
                         for try await ev in client.stream(model: model, messages: history, temperature: temp,
                                                           reasoningEffort: settings.reasoningEffort,
-                                                          tools: useTools ? AppTools.definitions : nil) {
+                                                          tools: useTools ? AppTools.definitions(settings: settings) : nil) {
                             switch ev {
                             case .content(let s):
                                 box.content += s
@@ -3102,16 +3168,108 @@ streamTask = nil
 }
 
 
+/// SSH 连接与命令执行（Citadel）。逐行 exec，不做完整 PTY 仿真。
+enum SSHRunner {
+    struct TimeoutError: LocalizedError {
+        var errorDescription: String? { "命令跑了 60 秒还没完，先停了。长时间的活请放到后台跑（比如 nohup ... &），再查结果。" }
+    }
+
+    static func connect(server: SSHServer, password: String) async throws -> SSHClient {
+        var settings = SSHClientSettings(
+            host: server.host.trimmed,
+            port: server.port,
+            authenticationMethod: {
+                .passwordBased(username: server.username.trimmed, password: password)
+            },
+            hostKeyValidator: .acceptAnything()
+        )
+        settings.connectTimeout = .seconds(15)
+        do {
+            return try await SSHClient.connect(to: settings)
+        } catch {
+            throw APIError(message: friendlyConnectError(error, server: server))
+        }
+    }
+
+    static func close(_ client: SSHClient?) async {
+        guard let client else { return }
+        // Citadel 的 close 在不同版本有同步/异步两种写法，try? await 两种都能过
+        try? await client.close()
+    }
+
+    /// 执行一条命令，stdout+stderr 合并返回。命令非零退出也尽量把输出带回来。
+    static func run(_ client: SSHClient, command: String, timeout: TimeInterval = 60) async throws -> String {
+        let work = Task { () throws -> String in
+            var out = ""
+            do {
+                let streams = try await client.executeCommandStream(command)
+                for try await event in streams {
+                    switch event {
+                    case .stdout(let buffer), .stderr(let buffer):
+                        out += String(decoding: Array(buffer.readableBytesView), as: UTF8.self)
+                    }
+                }
+            } catch {
+                // 命令以非零状态退出时流会抛错；已经拿到输出就把输出当结果返回
+                if out.isEmpty { throw error }
+            }
+            return out
+        }
+        let timer = Task {
+            try await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+            work.cancel()
+        }
+        defer { timer.cancel() }
+        do {
+            return try await work.value
+        } catch is CancellationError {
+            await close(client)
+            throw TimeoutError()
+        }
+    }
+
+    /// 一次性连接执行（AI 工具用）：连上、跑完、断开
+    static func oneShot(server: SSHServer, password: String, command: String,
+                        timeout: TimeInterval = 60) async throws -> String {
+        let client = try await connect(server: server, password: password)
+        do {
+            let out = try await run(client, command: command, timeout: timeout)
+            await close(client)
+            return out
+        } catch {
+            await close(client)
+            throw error
+        }
+    }
+
+    static func friendlyConnectError(_ error: Error, server: SSHServer) -> String {
+        let raw = "\(error)".lowercased()
+        if raw.contains("auth") || raw.contains("password") || raw.contains("permission") {
+            return "SSH 登录失败：用户名或密码不对，或者服务器不让用密码登录（只许密钥）。检查设置里的用户名和密码。"
+        }
+        if raw.contains("timeout") || raw.contains("timed out") {
+            return "SSH 连不上「\(server.name)」：等了 15 秒没响应。地址、端口对不对？服务器开着吗？手机网络（代理）有没有挡？"
+        }
+        if raw.contains("refused") {
+            return "SSH 被拒绝：\(server.host):\(server.port) 这个端口没人听。服务器的 SSH 服务开着吗？端口填对了吗？"
+        }
+        if raw.contains("resolve") || raw.contains("dns") || raw.contains("host") {
+            return "SSH 地址解析不了：\(server.host) 这个地址写对了吗？填 IP 或域名都行，不要带 http://。"
+        }
+        return "SSH 连接失败：\(error.localizedDescription)"
+    }
+}
+
 /// App 工具：模型在聊天里能自己调用的能力，执行结果喂回模型继续下一步
 enum AppTools {
-    static var definitions: [[String: Any]] {
+    static func definitions(settings: AppSettings) -> [[String: Any]] {
         func tool(_ name: String, _ desc: String, _ props: [String: Any], _ required: [String]) -> [String: Any] {
             ["type": "function",
              "function": ["name": name, "description": desc,
                           "parameters": ["type": "object", "properties": props, "required": required]]]
         }
         func str(_ desc: String) -> [String: Any] { ["type": "string", "description": desc] }
-        return [
+        var tools: [[String: Any]] = [
             tool("fetch_url", "打开一个链接，抓取网页正文。用户给了链接、或需要看网页内容时用。动态加载的页面会自动读它的数据接口。",
                  ["url": str("要打开的完整链接")], ["url"]),
             tool("download_lanzou", "下载蓝奏云分享链接的文件并解开读取内容（脚本、文本等）。用户给蓝奏云链接时用。",
@@ -3124,6 +3282,12 @@ enum AppTools {
                  ["prompt": str("图片描述"), "size": str("1024x1024、1536x1024 或 1024x1536，可不填")], ["prompt"]),
             tool("current_time", "获取当前日期时间。", [:], []),
         ]
+        if settings.sshAvailableForAI, let server = settings.activeSSHServer {
+            tools.append(tool("ssh_exec",
+                "在用户的服务器「\(server.name)」上通过 SSH 执行一条命令，返回输出。只在用户要求操作这台服务器时用；危险操作先说明等用户确认。",
+                ["command": str("要执行的完整命令")], ["command"]))
+        }
+        return tools
     }
 
     static func label(name: String, arguments: String) -> String {
@@ -3133,7 +3297,23 @@ enum AppTools {
         case "download_lanzou": return "下载蓝奏云文件"
         case "generate_file": return "生成文件 \((args["filename"] as? String) ?? "").\((args["kind"] as? String) ?? "")"
         case "generate_image": return "生成图片"
+        case "ssh_exec":
+            guard settings.sshAvailableForAI, let server = settings.activeSSHServer else {
+                return "SSH 没开：用户还没在设置里打开「允许AI使用SSH」或没选服务器。如实告诉用户去设置 → SSH 打开。"
+            }
+            let command = ((args["command"] as? String) ?? "").trimmed
+            guard !command.isEmpty else { return "命令是空的。" }
+            do {
+                let out = try await SSHRunner.oneShot(server: server,
+                                                      password: settings.sshPassword(for: server),
+                                                      command: command)
+                let text = out.isEmpty ? "（命令执行完了，没有输出）" : out
+                return String(text.prefix(8000))
+            } catch {
+                return "SSH 执行失败：" + friendlyError(error)
+            }
         case "current_time": return "看当前时间"
+        case "ssh_exec": return "SSH 执行命令"
         default: return name
         }
     }
@@ -4114,6 +4294,11 @@ struct HelpView: View {
                     Text("长期记忆")
                 }
                 Section {
+                    Text("设置 → SSH → 添加服务器：填名字（随便起，比如「云电脑」）、地址（IP 或域名，不要带 http://）、端口（默认 22）、用户名和密码，保存后点它选为当前服务器。点「打开终端」就能连上逐行敲命令，cd 切换目录会记住，常用命令有快捷按钮。想让 AI 帮你操作服务器（比如「看看云电脑还开着吗」「重启一下那个服务」），打开「允许AI使用SSH」，聊天里直接说就行；关掉后 AI 就碰不到服务器。密码只存在这台手机的钥匙串里，不进导出配置，也不会发给模型。连不上时先确认：服务器开着、SSH 服务开着、端口和密码没填错、手机代理没挡。")
+                } header: {
+                    Text("SSH 连服务器")
+                }
+                Section {
                     Text("点输入框左边的 + ：发照片让 AI 看图；发视频会截取画面给 AI 看，自己发的视频点开能播放；发文件可以读文本、PDF、Word、Excel、PPT 里的文字。想要文件直接打字说「给我一个 Excel」「生成一个 Word 文档」，App 会把内容打包成真文件发给你，点文件卡片就能分享保存。复杂任务它会自己一步步做：打开链接、下载文件、整理成 Excel 一气呵成，步骤不在聊天里刷屏，只给你结果（模型不支持工具时自动退回普通聊天；云电脑本地慢速模型会自动少带历史、链接先抓，只跑一轮，免得等太久）。")
                 } header: {
                     Text("发图片、视频、文件")
@@ -4181,6 +4366,8 @@ struct SettingsView: View {
     @State private var editingProvider: Provider?
     @State private var addingProvider = false
     @State private var showImportConfig = false
+    @State private var editingSSH: SSHServer?
+    @State private var addingSSH = false
     @State private var configStatus: String?
 
     private var videoProviderBinding: Binding<UUID?> {
@@ -4297,6 +4484,53 @@ struct SettingsView: View {
                 }
 
                 Section {
+                    if settings.sshServers.isEmpty {
+                        Text("还没有服务器。点下面添加，填你云电脑或服务器的地址、端口、用户名和密码，就能在手机上连它，也能让 AI 帮你操作。")
+                            .font(.footnote).foregroundColor(.secondary)
+                    }
+                    ForEach(settings.sshServers) { server in
+                        Button {
+                            settings.activeSSHID = server.id
+                        } label: {
+                            HStack {
+                                Image(systemName: server.id == settings.activeSSHServer?.id ? "checkmark.circle.fill" : "circle")
+                                    .foregroundColor(server.id == settings.activeSSHServer?.id ? .accentColor : .secondary)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(server.name).foregroundColor(.primary)
+                                    Text("\(server.username)@\(server.host):\(server.port)")
+                                        .font(.caption).foregroundColor(.secondary).lineLimit(1)
+                                }
+                                Spacer()
+                                Button { editingSSH = server } label: {
+                                    Image(systemName: "pencil").foregroundColor(.accentColor)
+                                }
+                                .buttonStyle(.borderless)
+                            }
+                        }
+                    }
+                    .onDelete { offsets in
+                        for i in offsets { settings.deleteSSHServer(settings.sshServers[i]) }
+                    }
+                    Button {
+                        addingSSH = true
+                    } label: {
+                        Label("添加服务器", systemImage: "plus.circle")
+                    }
+                    if let server = settings.activeSSHServer {
+                        NavigationLink {
+                            SSHTerminalView(server: server)
+                        } label: {
+                            Label("打开终端（\(server.name)）", systemImage: "terminal")
+                        }
+                    }
+                    Toggle("允许AI使用SSH", isOn: $settings.sshAIEnabled)
+                } header: {
+                    Text("SSH")
+                } footer: {
+                    Text("点一台服务器选为当前服务器，左滑删除。打开「允许AI使用SSH」后，聊天时 AI 能在当前服务器上执行命令（危险操作会先问你）；关掉就只有你自己能用终端。密码只存在这台手机的钥匙串里，不进导出配置。")
+                }
+
+                Section {
                     TextField("模型名，比如 gpt-4o-mini", text: $settings.model)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
@@ -4388,6 +4622,12 @@ struct SettingsView: View {
             }
             .sheet(item: $editingProvider) { p in
                 ProviderEditView(provider: p) { models = settings.savedModels; status = nil }
+            }
+            .sheet(isPresented: $addingSSH) {
+                SSHServerEditView(server: nil)
+            }
+            .sheet(item: $editingSSH) { server in
+                SSHServerEditView(server: server)
             }
             .sheet(isPresented: $showImportConfig) {
                 ImportConfigView { count in
@@ -4632,5 +4872,277 @@ struct ModelPickerView: View {
         .searchable(text: $query)
         .navigationTitle("选择模型")
         .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+// MARK: - SSH 服务器编辑 / 终端
+
+struct SSHServerEditView: View {
+    @EnvironmentObject var settings: AppSettings
+    @Environment(\.dismiss) private var dismiss
+    var server: SSHServer?
+    @State private var name = ""
+    @State private var host = ""
+    @State private var portText = "22"
+    @State private var username = ""
+    @State private var password = ""
+    @State private var showPassword = false
+    @State private var errorText: String?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("名字，比如 云电脑", text: $name)
+                    TextField("地址，IP 或域名", text: $host)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                    TextField("端口，默认 22", text: $portText)
+                        .keyboardType(.numberPad)
+                    TextField("用户名，比如 root / Admin", text: $username)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    HStack {
+                        if showPassword {
+                            TextField("密码", text: $password)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                        } else {
+                            SecureField("密码", text: $password)
+                        }
+                        Button {
+                            showPassword.toggle()
+                        } label: {
+                            Image(systemName: showPassword ? "eye.slash" : "eye")
+                                .foregroundColor(.secondary)
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                } footer: {
+                    Text("密码只存在这台手机的钥匙串里，不进导出配置，也不会发给模型。服务器只许密钥登录、不让用密码的话，这里连不上。")
+                }
+                if let e = errorText {
+                    Section { Text(e).font(.footnote).foregroundColor(.red) }
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background { AppBackdrop() }
+            .navigationTitle(server == nil ? "添加服务器" : "编辑服务器")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") { save() }
+                }
+            }
+            .onAppear {
+                if let server {
+                    name = server.name
+                    host = server.host
+                    portText = "\(server.port)"
+                    username = server.username
+                    password = settings.sshPassword(for: server)
+                }
+            }
+        }
+    }
+
+    private func save() {
+        let h = host.trimmed
+        let u = username.trimmed
+        guard !h.isEmpty else { errorText = "地址还没填，填服务器的 IP 或域名。"; return }
+        guard !u.isEmpty else { errorText = "用户名还没填。"; return }
+        guard let port = Int(portText.trimmed), (1...65535).contains(port) else {
+            errorText = "端口不对，填 1 到 65535 的数字，一般是 22。"
+            return
+        }
+        var s = server ?? SSHServer(name: "", host: h, port: port, username: u)
+        s.name = name.trimmed.isEmpty ? h : name.trimmed
+        s.host = h
+        s.port = port
+        s.username = u
+        settings.saveSSHServer(s, password: password)
+        dismiss()
+    }
+}
+
+/// SSH 终端：逐行输入命令执行，输出滚动显示。cd 目录在会话内记住（Linux 服务器）。
+struct SSHTerminalView: View {
+    @EnvironmentObject var settings: AppSettings
+    let server: SSHServer
+    @State private var client: SSHClient?
+    @State private var status = "未连接"
+    @State private var output = ""
+    @State private var input = ""
+    @State private var busy = false
+    @State private var cwd: String?
+    @State private var history: [String] = []
+
+    private var connected: Bool { client != nil }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(connected ? Color.green : Color.gray)
+                    .frame(width: 9, height: 9)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("\(server.username)@\(server.host):\(server.port)")
+                        .font(.footnote).lineLimit(1)
+                    Text(cwd.map { "\(status) · \($0)" } ?? status)
+                        .font(.caption).foregroundColor(.secondary).lineLimit(1)
+                }
+                Spacer()
+                if busy { ProgressView() }
+                Button(connected ? "断开" : "连接") {
+                    if connected { disconnect() } else { connect() }
+                }
+                .glassButton()
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+
+            ScrollViewReader { proxy in
+                ScrollView {
+                    Text(output.isEmpty ? "连上后在这里敲命令，一行一条。cd 切换目录会记住；clear 清屏。" : output)
+                        .font(.system(.footnote, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(12)
+                    Color.clear.frame(height: 1).id("sshBottom")
+                }
+                .onChange(of: output) { _ in
+                    withAnimation { proxy.scrollTo("sshBottom", anchor: .bottom) }
+                }
+            }
+            .background(Color.black.opacity(0.85))
+            .foregroundColor(.white)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(["ls -la", "pwd", "whoami", "df -h", "free -m", "uptime", "ps aux | head"], id: \.self) { cmd in
+                        Button(cmd) { run(cmd) }
+                            .font(.footnote)
+                            .glassButton()
+                            .disabled(!connected || busy)
+                    }
+                    if let last = history.last {
+                        Button("↑ \(last)") { input = last }
+                            .font(.footnote)
+                            .glassButton()
+                            .lineLimit(1)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+            }
+
+            HStack(spacing: 8) {
+                Text("$").font(.system(.body, design: .monospaced)).foregroundColor(.secondary)
+                TextField("输入命令", text: $input)
+                    .font(.system(.body, design: .monospaced))
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .submitLabel(.send)
+                    .onSubmit { submit() }
+                Button("发送") { submit() }
+                    .glassProminentButton()
+                    .disabled(!connected || busy || input.trimmed.isEmpty)
+            }
+            .padding(.horizontal, 12)
+            .padding(.bottom, 12)
+        }
+        .background { AppBackdrop() }
+        .navigationTitle("终端 · \(server.name)")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear { if !connected && !busy { connect() } }
+        .onDisappear { disconnect() }
+    }
+
+    private func append(_ text: String) {
+        output += text.hasSuffix("\n") || text.isEmpty ? text : text + "\n"
+        if output.count > 60000 { output = String(output.suffix(60000)) }
+    }
+
+    private func connect() {
+        guard !busy else { return }
+        busy = true
+        status = "连接中…"
+        let password = settings.sshPassword(for: server)
+        Task { @MainActor in
+            do {
+                let c = try await SSHRunner.connect(server: server, password: password)
+                client = c
+                status = "已连接"
+                append("已连上 \(server.name)（\(server.username)@\(server.host):\(server.port)）")
+                // 探一下是不是 Linux 风格 shell，是的话记住当前目录，cd 才好用
+                if let pwd = try? await SSHRunner.run(c, command: "pwd", timeout: 10) {
+                    let dir = pwd.trimmed
+                    if dir.hasPrefix("/") { cwd = dir }
+                }
+            } catch {
+                status = "连接失败"
+                append(friendlyError(error))
+            }
+            busy = false
+        }
+    }
+
+    private func disconnect() {
+        let c = client
+        client = nil
+        cwd = nil
+        status = "未连接"
+        Task { await SSHRunner.close(c) }
+    }
+
+    private func submit() {
+        let cmd = input.trimmed
+        guard !cmd.isEmpty else { return }
+        input = ""
+        run(cmd)
+    }
+
+    private func run(_ raw: String) {
+        let cmd = raw.trimmed
+        guard connected, !busy, !cmd.isEmpty, let client else { return }
+        history.append(cmd)
+        append("$ \(cmd)")
+        if cmd == "clear" { output = ""; return }
+        if cmd == "exit" || cmd == "断开" { disconnect(); append("已断开。"); return }
+        busy = true
+        Task { @MainActor in
+            do {
+                if cwd != nil, cmd == "cd" || cmd.hasPrefix("cd ") {
+                    // cd 单独处理：切过去并确认新目录，后面的命令都带上它
+                    let target = cmd == "cd" ? "~" : String(cmd.dropFirst(3)).trimmed
+                    let quoted = "'" + target.replacingOccurrences(of: "'", with: "'\\''") + "'"
+                    let base = cwd.map { "cd '\($0)' && " } ?? ""
+                    let out = try await SSHRunner.run(client, command: "\(base)cd \(quoted) && pwd")
+                    let dir = out.trimmed.components(separatedBy: "\n").last?.trimmed ?? ""
+                    if dir.hasPrefix("/") {
+                        cwd = dir
+                    } else {
+                        append(out.isEmpty ? "目录没切过去，看看路径对不对。" : out)
+                    }
+                } else {
+                    let full = cwd.map { "cd '\($0)' && \(cmd)" } ?? cmd
+                    let out = try await SSHRunner.run(client, command: full)
+                    if !out.isEmpty { append(out) }
+                }
+            } catch {
+                append(friendlyError(error))
+                if error is SSHRunner.TimeoutError {
+                    // 超时已把连接关掉，避免半死连接
+                    self.client = nil
+                    cwd = nil
+                    status = "已断开（超时）"
+                }
+            }
+            busy = false
+        }
     }
 }
