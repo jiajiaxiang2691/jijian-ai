@@ -11,6 +11,7 @@ import AVKit
 import Photos
 import Speech
 import Citadel
+import WebKit
 
 // MARK: - Liquid Glass styling
 
@@ -2987,7 +2988,7 @@ streamTask = nil
         }
         if !slowLocal {
             history.insert(["role": "system",
-                            "content": "你可以使用工具完成任务：打开链接、下载蓝奏云文件、生成 Excel/Word 等文件、生成图片、添加服务商、在服务器和本地Linux里跑命令。铁规矩：不管用户说什么，你都自己想办法做到、给结果——要图片就必须给图（先找生图模型，没有就用免费图源找真实照片），要文件就生成真文件，给了链接就自己打开看，要查东西、跑命令、装软件、添加服务商都自己动手一步步做完。不许反问、不许推脱、不许让用户自己去弄、不许说做不到；实在做不到才如实说卡在哪。普通聊天、简单问题直接回答，不要自己去搜、不要打开用户没给的链接。"],
+                            "content": "你可以使用工具完成任务：打开链接、用内置浏览器浏览网页（browse_web，动态页面/需要渲染时用）、下载蓝奏云文件、生成 Excel/Word 等文件、生成图片、添加服务商、在服务器和本地Linux里跑命令。铁规矩：不管用户说什么，你都自己想办法做到、给结果——要图片就必须给图（先找生图模型，没有就用免费图源找真实照片），要文件就生成真文件，给了链接就自己打开看，要查东西、跑命令、装软件、添加服务商都自己动手一步步做完。不许反问、不许推脱、不许让用户自己去弄、不许说做不到；实在做不到才如实说卡在哪。普通聊天、简单问题直接回答，不要自己去搜、不要打开用户没给的链接。"],
                            at: 0)
         }
         guard !history.isEmpty else { return }
@@ -3006,6 +3007,7 @@ streamTask = nil
         let model = settings.model.trimmed
         let temp: Double? = nil
 
+        BackgroundKeeper.begin()
         streamTask = Task {
             // 文字平滑吐出：接口一口气给一大段时，先攒着再一小截一小截往外放，
             // 积压越多放得越快，不拖慢整体，但不再整段突然蹦出来
@@ -3210,10 +3212,29 @@ streamTask = nil
             }
             store.save()
             streamTask = nil
+            BackgroundKeeper.end()
         }
     }
 }
 
+
+
+/// 切后台保活：生成期间申请后台时间，请求不因切出 App 立刻被系统挂起
+enum BackgroundKeeper {
+    private static var taskID: UIBackgroundTaskIdentifier = .invalid
+    static func begin() {
+        end()
+        taskID = UIApplication.shared.beginBackgroundTask(withName: "jijian-generate") {
+            end()
+        }
+    }
+    static func end() {
+        if taskID != .invalid {
+            UIApplication.shared.endBackgroundTask(taskID)
+            taskID = .invalid
+        }
+    }
+}
 
 /// SSH 连接与命令执行（Citadel）。逐行 exec，不做完整 PTY 仿真。
 enum SSHRunner {
@@ -3319,6 +3340,8 @@ enum AppTools {
         var tools: [[String: Any]] = [
             tool("fetch_url", "打开一个链接，抓取网页正文。用户给了链接、或需要看网页内容时用。动态加载的页面会自动读它的数据接口。",
                  ["url": str("要打开的完整链接")], ["url"]),
+            tool("browse_web", "用 App 内置浏览器打开网址，等页面渲染完再读正文。普通链接先用 fetch_url；页面是动态加载、fetch_url 读不到内容、或用户明确让浏览网页时用这个。",
+                 ["url": str("要打开的完整链接")], ["url"]),
             tool("download_lanzou", "下载蓝奏云分享链接的文件并解开读取内容（脚本、文本等）。用户给蓝奏云链接时用。",
                  ["url": str("蓝奏云分享链接"), "code": str("提取码，没有就留空")], ["url"]),
             tool("generate_file", "生成一个真文件发给用户（Excel/Word/CSV/txt/Markdown）。用户要文件、或内容适合做成文件时用。Excel/CSV 的 content 给 CSV 文本（第一行表头）；Word/txt/Markdown 给正文，第一行标题。",
@@ -3352,6 +3375,7 @@ enum AppTools {
         let args = parse(arguments)
         switch name {
         case "fetch_url": return "打开链接 " + (URL(string: (args["url"] as? String) ?? "")?.host ?? "")
+        case "browse_web": return "浏览网页 " + (URL(string: (args["url"] as? String) ?? "")?.host ?? "")
         case "download_lanzou": return "下载蓝奏云文件"
         case "generate_file": return "生成文件 \((args["filename"] as? String) ?? "").\((args["kind"] as? String) ?? "")"
         case "generate_image": return "生成图片"
@@ -3384,6 +3408,13 @@ enum AppTools {
             }
             if let page = await LinkFetcher.fetchText(url) { return page }
             return "链接没打开，可能是要登录或被网站拦了。不要编造内容，如实告诉用户。"
+        case "browse_web":
+            guard let raw = args["url"] as? String, let url = URL(string: raw),
+                  url.scheme == "http" || url.scheme == "https" else {
+                return "链接不对，打不开。"
+            }
+            if let page = await WebBrowser.shared.read(url) { return page }
+            return "网页没打开，可能是要登录或被网站拦了。不要编造内容，如实告诉用户。"
         case "download_lanzou":
             guard let raw = args["url"] as? String, let url = URL(string: raw) else {
                 return "链接不对。"
@@ -3477,6 +3508,66 @@ enum AppTools {
         default:
             return "没有这个工具。"
         }
+    }
+}
+
+
+/// AI 内置浏览器：WKWebView 打开网址、等渲染、读正文喂回模型
+@MainActor
+final class WebBrowser: NSObject, WKNavigationDelegate {
+    static let shared = WebBrowser()
+    private var webView: WKWebView?
+    private var continuation: CheckedContinuation<String?, Never>?
+    private var timeoutTask: Task<Void, Never>?
+
+    func read(_ url: URL) async -> String? {
+        finish(nil)
+        let config = WKWebViewConfiguration()
+        let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 844),
+                           configuration: config)
+        wv.navigationDelegate = self
+        wv.customUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+        webView = wv
+        return await withCheckedContinuation { cont in
+            continuation = cont
+            timeoutTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 25_000_000_000)
+                if !Task.isCancelled { self.finish(nil) }
+            }
+            wv.load(URLRequest(url: url, timeoutInterval: 20))
+        }
+    }
+
+    private func finish(_ text: String?) {
+        timeoutTask?.cancel()
+        timeoutTask = nil
+        webView?.stopLoading()
+        webView = nil
+        if let cont = continuation {
+            continuation = nil
+            cont.resume(returning: text)
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        // 等动态内容渲染一会儿再读正文
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard self.webView === webView else { return }
+            let js = "(document.title || '') + '\\n' + (document.body ? document.body.innerText : '')"
+            let result = try? await webView.evaluateJavaScript(js)
+            let text = (result as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            self.finish(text.isEmpty ? nil : String(text.prefix(8000)))
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        finish(nil)
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!,
+                 withError error: Error) {
+        finish(nil)
     }
 }
 
@@ -4216,21 +4307,15 @@ struct MessageRow: View, Equatable {
                                                            startPoint: .topLeading, endPoint: .bottomTrailing),
                                             in: RoundedRectangle(cornerRadius: 20))
                         } else {
+                            // 长按留给选中文字复制，不挂 contextMenu 抢长按；双击朗读
                             MarkdownText(text: message.content)
+                                .textSelection(.enabled)
                                 .padding(.horizontal, 14)
                                 .padding(.vertical, 10)
                                 .glassSurface(cornerRadius: 20)
-                                .contextMenu {
-                                    Button {
-                                        SpeechSpeaker.shared.toggle(messageID: message.id,
-                                                                    text: message.content)
-                                    } label: {
-                                        Label(isSpeaking ? "停止朗读" : "朗读",
-                                              systemImage: isSpeaking ? "stop.circle" : "speaker.wave.2")
-                                    }
-                                    Button {
-                                        UIPasteboard.general.string = message.content
-                                    } label: { Label("复制全文", systemImage: "doc.on.doc") }
+                                .onTapGesture(count: 2) {
+                                    SpeechSpeaker.shared.toggle(messageID: message.id,
+                                                                text: message.content)
                                 }
                         }
                     }
@@ -4243,7 +4328,7 @@ struct MessageRow: View, Equatable {
     }
 
     static func stepIcon(_ label: String) -> String {
-        if label.hasPrefix("打开链接") || label.hasPrefix("下载") { return "globe" }
+        if label.hasPrefix("打开链接") || label.hasPrefix("浏览网页") || label.hasPrefix("下载") { return "globe" }
         if label.hasPrefix("生成文件") { return "doc" }
         if label.hasPrefix("生成图片") { return "photo" }
         if label.hasPrefix("添加服务商") { return "plus.circle" }
@@ -4541,205 +4626,254 @@ struct SettingsView: View {
         ("Gemini", "https://generativelanguage.googleapis.com/v1beta/openai"),
     ]
 
+
+    @ViewBuilder
+    private func settingsEntry<Dest: View>(_ title: String, _ subtitle: String,
+                                           _ icon: String,
+                                           @ViewBuilder destination: () -> Dest) -> some View {
+        NavigationLink {
+            destination()
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: icon)
+                    .font(.title3)
+                    .foregroundColor(.accentColor)
+                    .frame(width: 28)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                    Text(subtitle).font(.caption).foregroundColor(.secondary)
+                }
+            }
+            .padding(.vertical, 4)
+        }
+    }
+
+    @ViewBuilder
+    private func subForm<Content: View>(_ title: String,
+                                        @ViewBuilder content: () -> Content) -> some View {
+        Form { content() }
+            .scrollContentBackground(.hidden)
+            .background { AppBackdrop() }
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+    }
+
+    @ViewBuilder private var modelSection: some View {
+        Section {
+            ForEach(settings.providers) { p in
+                Button {
+                    settings.activeID = p.id
+                    models = p.models
+                    status = nil
+                } label: {
+                    HStack {
+                        Image(systemName: p.id == settings.activeID ? "checkmark.circle.fill" : "circle")
+                            .foregroundColor(p.id == settings.activeID ? .accentColor : .secondary)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(p.name).foregroundColor(.primary)
+                            Text("\(p.model.isEmpty ? "未选模型" : p.model) · \(APIClient.normalize(p.baseURL))")
+                                .font(.caption).foregroundColor(.secondary).lineLimit(1)
+                        }
+                        Spacer()
+                        Button { editingProvider = p } label: {
+                            Image(systemName: "pencil").foregroundColor(.accentColor)
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                }
+            }
+            .onDelete { offsets in
+                for i in offsets { settings.deleteProvider(settings.providers[i]) }
+                models = settings.savedModels
+            }
+            Button {
+                addingProvider = true
+            } label: {
+                Label("添加服务商", systemImage: "plus.circle")
+            }
+            TextField("模型名，比如 gpt-4o-mini", text: $settings.model)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            Button {
+                Task { await fetchModels() }
+            } label: {
+                HStack {
+                    Text("获取模型列表")
+                    if loadingModels { Spacer(); ProgressView() }
+                }
+            }
+            if !models.isEmpty {
+                NavigationLink("从列表选（\(models.count) 个）") {
+                    ModelPickerView(models: models, selected: $settings.model)
+                }
+            }
+            Button {
+                Task { await test() }
+            } label: {
+                HStack {
+                    Text("测试连接")
+                    if testing { Spacer(); ProgressView() }
+                }
+            }
+            if let s = status {
+                Text(s).font(.footnote).textSelection(.enabled)
+            }
+        } header: {
+            Text("模型")
+        }
+    }
+
+    @ViewBuilder private var advancedSection: some View {
+        Section {
+            ZStack(alignment: .topLeading) {
+                if settings.systemPrompt.isEmpty {
+                    Text("系统提示词（可不填）")
+                        .foregroundColor(.secondary.opacity(0.6))
+                        .padding(.top, 8)
+                        .padding(.leading, 4)
+                }
+                TextEditor(text: $settings.systemPrompt)
+                    .frame(minHeight: 80)
+            }
+            Picker("思考强度", selection: $settings.reasoningEffort) {
+                Text("自动（模型默认）").tag("auto")
+                Text("不思考（最快）").tag("none")
+                Text("低").tag("low")
+                Text("中").tag("medium")
+                Text("高").tag("high")
+                Text("拉满").tag("max")
+            }
+            NavigationLink {
+                PresetManageView()
+            } label: {
+                Label("助手预设", systemImage: "person.crop.circle")
+            }
+            NavigationLink {
+                MemoryManageView()
+            } label: {
+                HStack {
+                    Label("长期记忆", systemImage: "brain")
+                    Spacer()
+                    Text(settings.memoryEnabled
+                         ? "\(settings.memories.count) 条"
+                         : "已关闭")
+                        .foregroundColor(.secondary)
+                }
+            }
+        } header: {
+            Text("高级")
+        }
+    }
+
+    @ViewBuilder private var sshSection: some View {
+        Section {
+            if settings.sshServers.isEmpty {
+                Text("还没有服务器。点下面添加，填你云电脑或服务器的地址、端口、用户名和密码，就能在手机上连它，也能让 AI 帮你操作。")
+                    .font(.footnote).foregroundColor(.secondary)
+            }
+            ForEach(settings.sshServers) { server in
+                Button {
+                    settings.activeSSHID = server.id
+                } label: {
+                    HStack {
+                        Image(systemName: server.id == settings.activeSSHServer?.id ? "checkmark.circle.fill" : "circle")
+                            .foregroundColor(server.id == settings.activeSSHServer?.id ? .accentColor : .secondary)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(server.name).foregroundColor(.primary)
+                            Text("\(server.username)@\(server.host):\(server.port)")
+                                .font(.caption).foregroundColor(.secondary).lineLimit(1)
+                        }
+                        Spacer()
+                        Button { editingSSH = server } label: {
+                            Image(systemName: "pencil").foregroundColor(.accentColor)
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                }
+            }
+            .onDelete { offsets in
+                for i in offsets { settings.deleteSSHServer(settings.sshServers[i]) }
+            }
+            Button {
+                addingSSH = true
+            } label: {
+                Label("添加服务器", systemImage: "plus.circle")
+            }
+            if let server = settings.activeSSHServer {
+                NavigationLink {
+                    SSHTerminalView(server: server)
+                } label: {
+                    Label("打开终端（\(server.name)）", systemImage: "terminal")
+                }
+            }
+        } header: {
+            Text("SSH")
+        } footer: {
+            Text("点一台服务器选为当前服务器，左滑删除。聊天时 AI 默认就能在当前服务器上执行命令，你也可以打开终端自己敲。密码只存在这台手机的钥匙串里，不进导出配置。")
+        }
+    }
+
+    @ViewBuilder private var dataSection: some View {
+        Section {
+            Button {
+                let text = settings.exportProvidersText()
+                UIPasteboard.general.string = text
+                configStatus = text.isEmpty
+                    ? "导出失败，再试一次。"
+                    : "已复制全部 \(settings.providers.count) 套服务商配置到剪贴板。里面有你的 sk，千万不要发给别人；换手机时在新手机粘贴导入就行。"
+            } label: {
+                Label("导出配置（复制）", systemImage: "doc.on.doc")
+            }
+            Button {
+                showImportConfig = true
+            } label: {
+                Label("导入配置（粘贴）", systemImage: "square.and.arrow.down")
+            }
+            if let s = configStatus {
+                Text(s).font(.footnote).foregroundColor(.secondary)
+            }
+            if onClearAll != nil {
+                Button("清空所有对话", role: .destructive) { confirmClear = true }
+            }
+        } header: {
+            Text("数据")
+        }
+    }
+
+    @ViewBuilder private var aboutSection: some View {
+        Section {
+            NavigationLink {
+                HelpView()
+            } label: {
+                Label("说明", systemImage: "book").foregroundStyle(.blue)
+            }
+            Link(destination: URL(string: "https://github.com/jiajiaxiang2691/jijian-ai/issues/new")!) {
+                Label("反馈", systemImage: "ladybug")
+            }
+            ShareLink(item: URL(string: "https://github.com/jiajiaxiang2691/jijian-ai/releases/latest")!) {
+                Label("分享", systemImage: "square.and.arrow.up")
+            }
+            HStack {
+                Text("版本")
+                Spacer()
+                Text(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "")
+                    .foregroundColor(.secondary)
+            }
+        } header: {
+            Text("关于") }
+    }
+
     var body: some View {
         NavigationStack {
             Form {
                 Section {
-                    ForEach(settings.providers) { p in
-                        Button {
-                            settings.activeID = p.id
-                            models = p.models
-                            status = nil
-                        } label: {
-                            HStack {
-                                Image(systemName: p.id == settings.activeID ? "checkmark.circle.fill" : "circle")
-                                    .foregroundColor(p.id == settings.activeID ? .accentColor : .secondary)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(p.name).foregroundColor(.primary)
-                                    Text("\(p.model.isEmpty ? "未选模型" : p.model) · \(APIClient.normalize(p.baseURL))")
-                                        .font(.caption).foregroundColor(.secondary).lineLimit(1)
-                                }
-                                Spacer()
-                                Button { editingProvider = p } label: {
-                                    Image(systemName: "pencil").foregroundColor(.accentColor)
-                                }
-                                .buttonStyle(.borderless)
-                            }
-                        }
-                    }
-                    .onDelete { offsets in
-                        for i in offsets { settings.deleteProvider(settings.providers[i]) }
-                        models = settings.savedModels
-                    }
-                    Button {
-                        addingProvider = true
-                    } label: {
-                        Label("添加服务商", systemImage: "plus.circle")
-                    }
-                    TextField("模型名，比如 gpt-4o-mini", text: $settings.model)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    Button {
-                        Task { await fetchModels() }
-                    } label: {
-                        HStack {
-                            Text("获取模型列表")
-                            if loadingModels { Spacer(); ProgressView() }
-                        }
-                    }
-                    if !models.isEmpty {
-                        NavigationLink("从列表选（\(models.count) 个）") {
-                            ModelPickerView(models: models, selected: $settings.model)
-                        }
-                    }
-                    Button {
-                        Task { await test() }
-                    } label: {
-                        HStack {
-                            Text("测试连接")
-                            if testing { Spacer(); ProgressView() }
-                        }
-                    }
-                    if let s = status {
-                        Text(s).font(.footnote).textSelection(.enabled)
-                    }
-                } header: {
-                    Text("模型")
+                    settingsEntry("模型", "服务商 · 聊天模型", "cpu") { subForm("模型") { modelSection } }
+                    settingsEntry("高级", "系统提示词 · 思考强度 · 预设 · 记忆", "slider.horizontal.3") { subForm("高级") { advancedSection } }
+                    settingsEntry("SSH", "服务器 · 终端", "network") { subForm("SSH") { sshSection } }
+                    settingsEntry("本地Linux", "安装 · 终端", "terminal") { subForm("本地Linux") { LinuxSettingsSection() } }
+                    settingsEntry("数据", "导入导出 · 清空对话", "externaldrive") { subForm("数据") { dataSection } }
+                    settingsEntry("关于", "说明 · 反馈 · 分享 · 版本", "info.circle") { subForm("关于") { aboutSection } }
                 }
-
-                Section {
-                    ZStack(alignment: .topLeading) {
-                        if settings.systemPrompt.isEmpty {
-                            Text("系统提示词（可不填）")
-                                .foregroundColor(.secondary.opacity(0.6))
-                                .padding(.top, 8)
-                                .padding(.leading, 4)
-                        }
-                        TextEditor(text: $settings.systemPrompt)
-                            .frame(minHeight: 80)
-                    }
-                    Picker("思考强度", selection: $settings.reasoningEffort) {
-                        Text("自动（模型默认）").tag("auto")
-                        Text("不思考（最快）").tag("none")
-                        Text("低").tag("low")
-                        Text("中").tag("medium")
-                        Text("高").tag("high")
-                        Text("拉满").tag("max")
-                    }
-                    NavigationLink {
-                        PresetManageView()
-                    } label: {
-                        Label("助手预设", systemImage: "person.crop.circle")
-                    }
-                    NavigationLink {
-                        MemoryManageView()
-                    } label: {
-                        HStack {
-                            Label("长期记忆", systemImage: "brain")
-                            Spacer()
-                            Text(settings.memoryEnabled
-                                 ? "\(settings.memories.count) 条"
-                                 : "已关闭")
-                                .foregroundColor(.secondary)
-                        }
-                    }
-                } header: {
-                    Text("高级")
-                }
-
-                Section {
-                    if settings.sshServers.isEmpty {
-                        Text("还没有服务器。点下面添加，填你云电脑或服务器的地址、端口、用户名和密码，就能在手机上连它，也能让 AI 帮你操作。")
-                            .font(.footnote).foregroundColor(.secondary)
-                    }
-                    ForEach(settings.sshServers) { server in
-                        Button {
-                            settings.activeSSHID = server.id
-                        } label: {
-                            HStack {
-                                Image(systemName: server.id == settings.activeSSHServer?.id ? "checkmark.circle.fill" : "circle")
-                                    .foregroundColor(server.id == settings.activeSSHServer?.id ? .accentColor : .secondary)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(server.name).foregroundColor(.primary)
-                                    Text("\(server.username)@\(server.host):\(server.port)")
-                                        .font(.caption).foregroundColor(.secondary).lineLimit(1)
-                                }
-                                Spacer()
-                                Button { editingSSH = server } label: {
-                                    Image(systemName: "pencil").foregroundColor(.accentColor)
-                                }
-                                .buttonStyle(.borderless)
-                            }
-                        }
-                    }
-                    .onDelete { offsets in
-                        for i in offsets { settings.deleteSSHServer(settings.sshServers[i]) }
-                    }
-                    Button {
-                        addingSSH = true
-                    } label: {
-                        Label("添加服务器", systemImage: "plus.circle")
-                    }
-                    if let server = settings.activeSSHServer {
-                        NavigationLink {
-                            SSHTerminalView(server: server)
-                        } label: {
-                            Label("打开终端（\(server.name)）", systemImage: "terminal")
-                        }
-                    }
-                } header: {
-                    Text("SSH")
-                } footer: {
-                    Text("点一台服务器选为当前服务器，左滑删除。聊天时 AI 默认就能在当前服务器上执行命令，你也可以打开终端自己敲。密码只存在这台手机的钥匙串里，不进导出配置。")
-                }
-
-                LinuxSettingsSection()
-
-                Section {
-                    Button {
-                        let text = settings.exportProvidersText()
-                        UIPasteboard.general.string = text
-                        configStatus = text.isEmpty
-                            ? "导出失败，再试一次。"
-                            : "已复制全部 \(settings.providers.count) 套服务商配置到剪贴板。里面有你的 sk，千万不要发给别人；换手机时在新手机粘贴导入就行。"
-                    } label: {
-                        Label("导出配置（复制）", systemImage: "doc.on.doc")
-                    }
-                    Button {
-                        showImportConfig = true
-                    } label: {
-                        Label("导入配置（粘贴）", systemImage: "square.and.arrow.down")
-                    }
-                    if let s = configStatus {
-                        Text(s).font(.footnote).foregroundColor(.secondary)
-                    }
-                    if onClearAll != nil {
-                        Button("清空所有对话", role: .destructive) { confirmClear = true }
-                    }
-                } header: {
-                    Text("数据")
-                }
-
-                Section {
-                    NavigationLink {
-                        HelpView()
-                    } label: {
-                        Label("说明", systemImage: "book").foregroundStyle(.blue)
-                    }
-                    Link(destination: URL(string: "https://github.com/jiajiaxiang2691/jijian-ai/issues/new")!) {
-                        Label("反馈", systemImage: "ladybug")
-                    }
-                    ShareLink(item: URL(string: "https://github.com/jiajiaxiang2691/jijian-ai/releases/latest")!) {
-                        Label("分享", systemImage: "square.and.arrow.up")
-                    }
-                    HStack {
-                        Text("版本")
-                        Spacer()
-                        Text(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "")
-                            .foregroundColor(.secondary)
-                    }
-                } header: {
-                    Text("关于") }
             }
             .scrollContentBackground(.hidden)
             .background { AppBackdrop() }

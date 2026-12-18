@@ -12,8 +12,8 @@ android {
         applicationId = "com.jiajiaxiang.skchat"
         minSdk = 26
         targetSdk = 35
-        versionCode = 92
-        versionName = "1.8.8"
+        versionCode = 93
+        versionName = "1.8.9"
         ndk {
             abiFilters += "arm64-v8a"
         }

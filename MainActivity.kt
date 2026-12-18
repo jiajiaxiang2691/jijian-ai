@@ -8,6 +8,8 @@ import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
@@ -154,6 +156,9 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlin.coroutines.resume
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -299,6 +304,7 @@ fun String.trimmed(): String = trim()
 // MARK: - 存储（设置 + 对话）
 
 class Store(private val ctx: Context) {
+    val appContext: Context get() = ctx.applicationContext
 private val prefs = ctx.getSharedPreferences("skchat", Context.MODE_PRIVATE)
 private val convFile = File(ctx.filesDir, "conversations.json")
 
@@ -2422,6 +2428,8 @@ object AppTools {
         return JSONArray()
             .put(tool("fetch_url", "打开一个链接，抓取网页正文。用户给了链接、或需要看网页内容时用。动态加载的页面会自动读它的数据接口。",
                 JSONObject().put("url", str("要打开的完整链接")), listOf("url")))
+            .put(tool("browse_web", "用 App 内置浏览器打开网址，等页面渲染完再读正文。普通链接先用 fetch_url；页面是动态加载、fetch_url 读不到内容、或用户明确让浏览网页时用这个。",
+                JSONObject().put("url", str("要打开的完整链接")), listOf("url")))
             .put(tool("download_lanzou", "下载蓝奏云分享链接的文件并解开读取内容（脚本、文本等）。用户给蓝奏云链接时用。",
                 JSONObject().put("url", str("蓝奏云分享链接")).put("code", str("提取码，没有就留空")), listOf("url")))
             .put(tool("generate_file", "生成一个真文件发给用户（Excel/Word/CSV/txt/Markdown）。用户要文件、或内容适合做成文件时用。Excel/CSV 的 content 给 CSV 文本（第一行表头）；Word/txt/Markdown 给正文，第一行标题。",
@@ -2443,6 +2451,7 @@ object AppTools {
         val args = parse(arguments)
         return when (name) {
             "fetch_url" -> "打开链接 " + (try { java.net.URL(args.optString("url")).host } catch (e: Exception) { "" })
+            "browse_web" -> "浏览网页 " + (try { java.net.URL(args.optString("url")).host } catch (e: Exception) { "" })
             "download_lanzou" -> "下载蓝奏云文件"
             "generate_file" -> "生成文件 ${args.optString("filename")}.${args.optString("kind")}"
             "generate_image" -> "生成图片"
@@ -2471,6 +2480,12 @@ object AppTools {
                     withContext(Dispatchers.IO) { LinkFetcher.fetchText(url) }
                         ?: "链接没打开，可能是要登录或被网站拦了。不要编造内容，如实告诉用户。"
                 }
+            }
+            "browse_web" -> {
+                val url = args.optString("url")
+                if (!url.startsWith("http://") && !url.startsWith("https://")) "链接不对，打不开。"
+                else WebBrowser.read(store.appContext, url)
+                    ?: "网页没打开，可能是要登录或被网站拦了。不要编造内容，如实告诉用户。"
             }
             "download_lanzou" -> {
                 val url = args.optString("url")
@@ -2582,6 +2597,57 @@ object AppTools {
                 }
             }
             else -> "没有这个工具。"
+        }
+    }
+}
+
+
+/// AI 内置浏览器：WebView 打开网址、等渲染、读正文喂回模型
+object WebBrowser {
+    suspend fun read(context: Context, url: String): String? {
+        return withTimeoutOrNull(25_000) {
+            withContext(Dispatchers.Main) {
+                suspendCancellableCoroutine { cont ->
+                    val wv = WebView(context)
+                    wv.settings.javaScriptEnabled = true
+                    wv.settings.domStorageEnabled = true
+                    wv.settings.userAgentString =
+                        "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36"
+                    var resumed = false
+                    fun finish(text: String?) {
+                        if (!resumed) {
+                            resumed = true
+                            try { wv.stopLoading(); wv.destroy() } catch (e: Exception) { }
+                            if (cont.isActive) cont.resume(text)
+                        }
+                    }
+                    wv.webViewClient = object : WebViewClient() {
+                        override fun onPageFinished(view: WebView?, u: String?) {
+                            view?.postDelayed({
+                                view.evaluateJavascript(
+                                    "(document.title || '') + '\\n' + (document.body ? document.body.innerText : '')"
+                                ) { raw ->
+                                    val text = try {
+                                        org.json.JSONArray("[" + (raw ?: "null") + "]").optString(0)
+                                    } catch (e: Exception) { "" }
+                                    val clean = text.trim()
+                                    finish(if (clean.isEmpty()) null else clean.take(8000))
+                                }
+                            }, 1500)
+                        }
+                        override fun onReceivedError(
+                            view: WebView?, request: android.webkit.WebResourceRequest?,
+                            error: android.webkit.WebResourceError?
+                        ) {
+                            if (request?.isForMainFrame == true) finish(null)
+                        }
+                    }
+                    cont.invokeOnCancellation {
+                        try { wv.stopLoading(); wv.destroy() } catch (e: Exception) { }
+                    }
+                    wv.loadUrl(url)
+                }
+            }
         }
     }
 }
@@ -3831,7 +3897,7 @@ val linuxNote = if (store.linuxInstalledVersion != null)
 "你还有 shell_exec 工具，可以在手机本地 Linux（Alpine）里执行命令：apk add 装软件（先 apk update），工作区 /workspace 放文件。用户让你跑命令、装软件、处理文件、查系统状态时用它；普通聊天不要用。直接执行，不要反问、不要等确认，执行完把关键输出如实汇报，不要编造结果。"
 else ""
 withTools.put(JSONObject().put("role", "system")
-.put("content", "你可以使用工具完成任务：打开链接、下载蓝奏云文件、生成 Excel/Word 等文件、生成图片、添加服务商、在服务器和本地Linux里跑命令。铁规矩：不管用户说什么，你都自己想办法做到、给结果——要图片就必须给图（先找生图模型，没有就用免费图源找真实照片），要文件就生成真文件，给了链接就自己打开看，要查东西、跑命令、装软件、添加服务商都自己动手一步步做完。不许反问、不许推脱、不许让用户自己去弄、不许说做不到；实在做不到才如实说卡在哪。普通聊天、简单问题直接回答，不要自己去搜、不要打开用户没给的链接。" + sshNote + linuxNote))
+.put("content", "你可以使用工具完成任务：打开链接、用内置浏览器浏览网页（browse_web，动态页面/需要渲染时用）、下载蓝奏云文件、生成 Excel/Word 等文件、生成图片、添加服务商、在服务器和本地Linux里跑命令。铁规矩：不管用户说什么，你都自己想办法做到、给结果——要图片就必须给图（先找生图模型，没有就用免费图源找真实照片），要文件就生成真文件，给了链接就自己打开看，要查东西、跑命令、装软件、添加服务商都自己动手一步步做完。不许反问、不许推脱、不许让用户自己去弄、不许说做不到；实在做不到才如实说卡在哪。普通聊天、简单问题直接回答，不要自己去搜、不要打开用户没给的链接。" + sshNote + linuxNote))
 for (i in 0 until history.length()) withTools.put(history.get(i))
 while (history.length() > 0) history.remove(0)
 for (i in 0 until withTools.length()) history.put(withTools.get(i))
@@ -4922,7 +4988,7 @@ TextButton(onClick = { showProviderMenu = false}) { Text("取消")}
 }
 
 fun stepIcon(label: String): String = when {
-    label.startsWith("打开链接") || label.startsWith("下载") -> "🌐"
+    label.startsWith("打开链接") || label.startsWith("浏览网页") || label.startsWith("下载") -> "🌐"
     label.startsWith("生成文件") -> "📄"
     label.startsWith("生成图片") -> "🖼"
     label.startsWith("添加服务商") -> "➕"
@@ -5053,37 +5119,18 @@ fun MessageRow(message: ChatMessage, isStreaming: Boolean, onContinue: (() -> Un
                         )
                     }
                 } else {
-                    Box {
-                        Box(
-                            Modifier
-                                .glass(20)
-                                .animateContentSize()
-                                .combinedClickable(
-                                    onClick = {},
-                                    onLongClick = { showMenu = true }
-                                )
-                                .padding(horizontal = 14.dp, vertical = 10.dp)
-                        ) {
-                            MarkdownText(message.content)
-                        }
-                        DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
-                            DropdownMenuItem(
-                                text = { Text(if (Speaker.speakingID == message.id) "停止朗读" else "朗读") },
-                                onClick = {
-                                    showMenu = false
-                                    Speaker.toggle(ctx, message.id, message.content)
-                                }
+                    // 长按留给 SelectionContainer 选中文字复制，不挂长按菜单；双击朗读
+                    Box(
+                        Modifier
+                            .glass(20)
+                            .animateContentSize()
+                            .combinedClickable(
+                                onClick = {},
+                                onDoubleClick = { Speaker.toggle(ctx, message.id, message.content) }
                             )
-                            DropdownMenuItem(
-                                text = { Text("复制全文") },
-                                onClick = {
-                                    showMenu = false
-                                    val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                    cm.setPrimaryClip(ClipData.newPlainText("极简AI", message.content))
-                                    Toast.makeText(ctx, "已复制", Toast.LENGTH_SHORT).show()
-                                }
-                            )
-                        }
+                            .padding(horizontal = 14.dp, vertical = 10.dp)
+                    ) {
+                        MarkdownText(message.content)
                     }
                 }
             } else if (isStreaming && reasoning.isNullOrEmpty()) {
@@ -5882,6 +5929,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
     var showSSHTerminal by remember { mutableStateOf(false) }
     var showLinuxTerminal by remember { mutableStateOf(false) }
     var confirmDeleteLinux by remember { mutableStateOf(false) }
+    var settingsPage by remember { mutableStateOf<String?>(null) }
     var linuxSize by remember { mutableStateOf<Long?>(null) }
     LaunchedEffect(store.linuxInstalledVersion) {
         linuxSize = if (store.linuxInstalledVersion != null)
@@ -5904,9 +5952,18 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 .padding(horizontal = 12.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Spacer(Modifier.width(64.dp))
+            if (settingsPage != null) {
+                Text(
+                    "‹ 返回", fontSize = 16.sp, color = Color(0xFF007AFF),
+                    modifier = Modifier
+                        .clickable { settingsPage = null }
+                        .padding(horizontal = 8.dp, vertical = 6.dp)
+                )
+            } else {
+                Spacer(Modifier.width(64.dp))
+            }
             Text(
-                "设置", fontSize = 18.sp, fontWeight = FontWeight.Bold,
+                settingsPage ?: "设置", fontSize = 18.sp, fontWeight = FontWeight.Bold,
                 modifier = Modifier.weight(1f),
                 textAlign = androidx.compose.ui.text.style.TextAlign.Center
             )
@@ -5925,7 +5982,33 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 .padding(horizontal = 14.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(18.dp)
         ) {
-            SectionCard("模型") {
+            if (settingsPage == null) {
+                SectionCard("设置") {
+                    val entries = listOf(
+                        "模型" to "服务商 · 聊天模型",
+                        "高级" to "系统提示词 · 思考强度 · 预设 · 记忆",
+                        "SSH" to "服务器 · 终端",
+                        "本地Linux" to "安装 · 终端",
+                        "数据" to "导入导出 · 清空对话",
+                        "关于" to "说明 · 反馈 · 分享 · 版本"
+                    )
+                    for ((title, subtitle) in entries) {
+                        Row(
+                            Modifier.fillMaxWidth()
+                                .clickable { settingsPage = title }
+                                .padding(vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(title, fontSize = 16.sp)
+                                Text(subtitle, fontSize = 12.sp, color = Color.Gray)
+                            }
+                            Text("›", fontSize = 20.sp, color = Color.Gray.copy(alpha = 0.6f))
+                        }
+                    }
+                }
+            }
+            if (settingsPage == "模型") SectionCard("模型") {
                 for (p in store.providers) {
                     Row(
                         Modifier
@@ -6051,7 +6134,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 }
             }
 
-            SectionCard("高级") {
+            if (settingsPage == "高级") SectionCard("高级") {
                 TextField(
                     value = store.systemPrompt,
                     onValueChange = { store.updateSystemPrompt(it) },
@@ -6147,7 +6230,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 }
             }
 
-            SectionCard("SSH", footer = "密码只保存在本机，不会进导出配置。聊天时 AI 默认就能用 SSH 操作当前服务器。") {
+            if (settingsPage == "SSH") SectionCard("SSH", footer = "密码只保存在本机，不会进导出配置。聊天时 AI 默认就能用 SSH 操作当前服务器。") {
                 if (store.sshServers.isEmpty()) {
                     Text("还没添加服务器。添加后可以打开终端自己输命令，也能让 AI 连上去干活。",
                         fontSize = 14.sp, color = Color.Gray)
@@ -6201,7 +6284,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 }) { Text("打开SSH终端", color = Color(0xFF007AFF)) }
             }
 
-            SectionCard("本地Linux", footer = "装好后手机里就有个真 Linux（Alpine），能 apk 装软件。/workspace 是工作区，删除或重装环境都保留。聊天时 AI 默认就能用本地 Linux。") {
+            if (settingsPage == "本地Linux") SectionCard("本地Linux", footer = "装好后手机里就有个真 Linux（Alpine），能 apk 装软件。/workspace 是工作区，删除或重装环境都保留。聊天时 AI 默认就能用本地 Linux。") {
                 Text(
                     when {
                         store.linuxInstalling -> store.linuxInstallStatus.ifEmpty { "正在安装…" }
@@ -6259,7 +6342,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 }
             }
 
-            SectionCard("数据", footer = "导出文本里含 sk，不要发给别人。和苹果版之间也能互相导入。") {
+            if (settingsPage == "数据") SectionCard("数据", footer = "导出文本里含 sk，不要发给别人。和苹果版之间也能互相导入。") {
                 Row {
                     TextButton(onClick = {
                         val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -6281,7 +6364,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 )
             }
 
-            SectionCard("关于") {
+            if (settingsPage == "关于") SectionCard("关于") {
                 TextButton(onClick = { showHelp = true }) { Text("▤  说明", color = Color(0xFF007AFF)) }
                 TextButton(onClick = {
                     try {
@@ -6307,7 +6390,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 }) { Text("⇪  分享", color = Color(0xFF007AFF)) }
                 Row(Modifier.fillMaxWidth()) {
                     Text("版本", modifier = Modifier.weight(1f))
-                    Text("1.8.8", color = Color.Gray)
+                    Text("1.8.9", color = Color.Gray)
                 }
             }
             Spacer(Modifier.height(24.dp))
