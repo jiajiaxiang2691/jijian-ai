@@ -5975,9 +5975,8 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                         .clickable { addingProvider = true }
                         .padding(vertical = 8.dp)
                 )
-            }
-
-            SectionCard("聊天模型") {
+                Text("聊天模型", fontSize = 13.sp, color = Color.Gray,
+                    modifier = Modifier.padding(top = 10.dp, bottom = 4.dp))
                 PlainField(store.active.model,
                     { v -> store.updateActive { it.copy(model = v) } },
                     "模型名，比如 gpt-4o-mini")
@@ -6018,9 +6017,6 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                         Text("›", fontSize = 20.sp, color = Color.Gray.copy(alpha = 0.6f))
                     }
                 }
-            }
-
-            SectionCard("") {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     TextButton(
                         enabled = !testing,
@@ -6084,9 +6080,10 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                         color = Color.Gray
                     )
                 }
-            }
-
-            SectionCard("助手预设", footer = "在主页或新对话页点选助手，就按它的身份开新对话。") {
+                Text("助手预设", fontSize = 13.sp, color = Color.Gray,
+                    modifier = Modifier.padding(top = 10.dp, bottom = 4.dp))
+                Text("在主页或新对话页点选助手，就按它的身份开新对话。", fontSize = 12.sp, color = Color.Gray,
+                    modifier = Modifier.padding(bottom = 4.dp))
                 for (preset in store.allPresets) {
                     Row(
                         Modifier.fillMaxWidth().padding(vertical = 4.dp),
@@ -6115,9 +6112,10 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                         .clickable { showAddPreset = true }
                         .padding(vertical = 8.dp)
                 )
-            }
-
-            SectionCard("长期记忆", footer = "打开后每轮聊天都会带上这些事。聊天里说「记住：…」也会自动存进来。") {
+                Text("长期记忆", fontSize = 13.sp, color = Color.Gray,
+                    modifier = Modifier.padding(top = 10.dp, bottom = 4.dp))
+                Text("打开后每轮聊天都会带上这些事。聊天里说「记住：…」也会自动存进来。", fontSize = 12.sp, color = Color.Gray,
+                    modifier = Modifier.padding(bottom = 4.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("启用长期记忆", modifier = Modifier.weight(1f))
                     Switch(
@@ -6275,9 +6273,6 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                         showImport = true
                     }) { Text("导入配置", color = Color(0xFF007AFF)) }
                 }
-            }
-
-            SectionCard("") {
                 Text(
                     "清空所有对话", color = Color.Red, fontSize = 16.sp,
                     modifier = Modifier.fillMaxWidth()
@@ -6287,6 +6282,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
             }
 
             SectionCard("关于") {
+                TextButton(onClick = { showHelp = true }) { Text("▤  说明", color = Color(0xFF007AFF)) }
                 TextButton(onClick = {
                     try {
                         ctx.startActivity(
@@ -6309,10 +6305,9 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                     }
                     ctx.startActivity(Intent.createChooser(intent, "分享"))
                 }) { Text("⇪  分享", color = Color(0xFF007AFF)) }
-                TextButton(onClick = { showHelp = true }) { Text("▤  说明", color = Color(0xFF007AFF)) }
                 Row(Modifier.fillMaxWidth()) {
                     Text("版本", modifier = Modifier.weight(1f))
-                    Text("1.8.6", color = Color.Gray)
+                    Text("1.8.7", color = Color.Gray)
                 }
             }
             Spacer(Modifier.height(24.dp))

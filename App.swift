@@ -4569,10 +4569,6 @@ struct SettingsView: View {
                     } label: {
                         Label("添加服务商", systemImage: "plus.circle")
                     }
-                } header: {
-                    Text("模型") }
-
-                Section {
                     TextField("模型名，比如 gpt-4o-mini", text: $settings.model)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
@@ -4589,11 +4585,6 @@ struct SettingsView: View {
                             ModelPickerView(models: models, selected: $settings.model)
                         }
                     }
-                } header: {
-                    Text("聊天模型")
-                }
-
-                Section {
                     Button {
                         Task { await test() }
                     } label: {
@@ -4605,6 +4596,8 @@ struct SettingsView: View {
                     if let s = status {
                         Text(s).font(.footnote).textSelection(.enabled)
                     }
+                } header: {
+                    Text("模型")
                 }
 
                 Section {
@@ -4626,11 +4619,6 @@ struct SettingsView: View {
                         Text("高").tag("high")
                         Text("拉满").tag("max")
                     }
-                } header: {
-                    Text("高级")
-                }
-
-                Section {
                     NavigationLink {
                         PresetManageView()
                     } label: {
@@ -4649,7 +4637,7 @@ struct SettingsView: View {
                         }
                     }
                 } header: {
-                    Text("助手预设与长期记忆")
+                    Text("高级")
                 }
 
                 Section {
@@ -4718,27 +4706,24 @@ struct SettingsView: View {
                     if let s = configStatus {
                         Text(s).font(.footnote).foregroundColor(.secondary)
                     }
+                    if onClearAll != nil {
+                        Button("清空所有对话", role: .destructive) { confirmClear = true }
+                    }
                 } header: {
                     Text("数据")
                 }
 
-                if onClearAll != nil {
-                    Section {
-                        Button("清空所有对话", role: .destructive) { confirmClear = true }
-                    }
-                }
-
                 Section {
+                    NavigationLink {
+                        HelpView()
+                    } label: {
+                        Label("说明", systemImage: "book").foregroundStyle(.blue)
+                    }
                     Link(destination: URL(string: "https://github.com/jiajiaxiang2691/jijian-ai/issues/new")!) {
                         Label("反馈", systemImage: "ladybug")
                     }
                     ShareLink(item: URL(string: "https://github.com/jiajiaxiang2691/jijian-ai/releases/latest")!) {
                         Label("分享", systemImage: "square.and.arrow.up")
-                    }
-                    NavigationLink {
-                        HelpView()
-                    } label: {
-                        Label("说明", systemImage: "book").foregroundStyle(.blue)
                     }
                     HStack {
                         Text("版本")
