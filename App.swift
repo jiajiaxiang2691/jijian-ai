@@ -2122,7 +2122,7 @@ struct ChatView: View {
     var body: some View {
         chatArea
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            inputBar.background { AppBackdrop() }
+            inputBar.background(.ultraThinMaterial)
         }
         .background { AppBackdrop() }
         .navigationTitle(conversation?.title ?? "对话")
