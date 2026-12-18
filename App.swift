@@ -2115,17 +2115,24 @@ struct ChatView: View {
     @StateObject private var voice = VoiceInput()
     @State private var voiceBaseText = ""
 
+    private var displayTitle: String {
+        let t = conversation?.title ?? "对话"
+        return t.hasPrefix("http") ? "链接分析" : t
+    }
+
     private var conversation: Conversation? {
         store.conversations.first { $0.id == conversationID }
     }
 
     var body: some View {
         chatArea
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            inputBar.background(.ultraThinMaterial)
+            inputBar
         }
         .background { AppBackdrop() }
-        .navigationTitle(conversation?.title ?? "对话")
+        .toolbarBackground(.ultraThinMaterial, for: .navigationBar)
+        .navigationTitle(displayTitle)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .navigationBarTrailing) {

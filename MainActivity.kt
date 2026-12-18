@@ -6307,7 +6307,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 }) { Text("⇪  分享", color = Color(0xFF007AFF)) }
                 Row(Modifier.fillMaxWidth()) {
                     Text("版本", modifier = Modifier.weight(1f))
-                    Text("1.8.7", color = Color.Gray)
+                    Text("1.8.8", color = Color.Gray)
                 }
             }
             Spacer(Modifier.height(24.dp))
