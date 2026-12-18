@@ -6312,7 +6312,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 TextButton(onClick = { showHelp = true }) { Text("▤  说明", color = Color(0xFF007AFF)) }
                 Row(Modifier.fillMaxWidth()) {
                     Text("版本", modifier = Modifier.weight(1f))
-                    Text("1.8.3", color = Color.Gray)
+                    Text("1.8.4", color = Color.Gray)
                 }
             }
             Spacer(Modifier.height(24.dp))

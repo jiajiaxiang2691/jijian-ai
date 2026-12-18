@@ -32,7 +32,7 @@ struct AppBackdrop: View {
         }
         .drawingGroup()
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .ignoresSafeArea(.all)
+        .ignoresSafeArea(.container)
     }
 }
 
