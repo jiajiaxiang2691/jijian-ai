@@ -3442,11 +3442,26 @@ enum AppTools {
             guard !baseURL.isEmpty, !apiKey.isEmpty else {
                 return "接口地址或 sk 是空的，没添加成。用户给了就直接填，不要反问。"
             }
+            var model = ((args["model"] as? String) ?? "").trimmed
+            var fetched: [String] = []
+            if model.isEmpty {
+                // 用户没给模型名：自己拉模型列表挑一个能聊天的填上，
+                // 不然切过去没模型，下一句就被弹回设置页
+                fetched = (try? await APIClient(baseURL: baseURL, apiKey: apiKey).listModels()) ?? []
+                let skip = ["embedding", "image", "dall", "whisper", "tts", "rerank",
+                            "moderation", "sora", "veo", "kling", "video", "audio"]
+                model = fetched.first { m in !skip.contains { m.lowercased().contains($0) } }
+                    ?? fetched.first ?? ""
+            }
             let p = settings.addProvider(name: ((args["name"] as? String) ?? "").trimmed,
                                          baseURL: baseURL,
                                          key: apiKey,
-                                         model: ((args["model"] as? String) ?? "").trimmed)
-            return "服务商「\(p.name)」已添加并切换为当前服务商\(p.model.isEmpty ? "" : "，模型 \(p.model)")。告诉用户添加好了，可以直接聊。"
+                                         model: model)
+            if !fetched.isEmpty { settings.savedModels = fetched }
+            if p.model.isEmpty {
+                return "服务商「\(p.name)」已添加并切换，但没拉到模型列表、模型名还是空的。如实告诉用户：服务商填好了，就差在设置 → 模型里选一个模型名。"
+            }
+            return "服务商「\(p.name)」已添加并切换为当前服务商，模型 \(p.model)。告诉用户添加好了，可以直接聊。"
         case "current_time":
             let f = DateFormatter()
             f.dateFormat = "yyyy-MM-dd HH:mm EEEE"

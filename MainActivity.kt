@@ -2516,11 +2516,34 @@ object AppTools {
                 if (baseURL.isEmpty() || apiKey.isEmpty()) {
                     "接口地址或 sk 是空的，没添加成。用户给了就直接填，不要反问。"
                 } else {
+                    var model = args.optString("model").trimmed()
+                    var fetched: List<String> = emptyList()
+                    if (model.isEmpty()) {
+                        // 用户没给模型名：自己拉模型列表挑一个能聊天的填上，
+                        // 不然切过去没模型，下一句就被弹回设置页
+                        fetched = try {
+                            APIClient(baseURL, apiKey).listModels()
+                        } catch (e: Exception) {
+                            emptyList()
+                        }
+                        val skip = listOf("embedding", "image", "dall", "whisper", "tts",
+                            "rerank", "moderation", "sora", "veo", "kling", "video", "audio")
+                        model = fetched.firstOrNull { m ->
+                            skip.none { m.lowercase().contains(it) }
+                        } ?: fetched.firstOrNull() ?: ""
+                    }
                     val p = store.addProvider(args.optString("name").trimmed(), baseURL, apiKey,
-                        model = args.optString("model").trimmed())
-                    "服务商「${p.name}」已添加并切换为当前服务商" +
-                        (if (p.model.isEmpty()) "" else "，模型 ${p.model}") +
-                        "。告诉用户添加好了，可以直接聊。"
+                        model = model)
+                    if (fetched.isNotEmpty()) {
+                        store.updateActive { it.copy(models = fetched) }
+                    }
+                    if (p.model.isEmpty()) {
+                        "服务商「${p.name}」已添加并切换，但没拉到模型列表、模型名还是空的。" +
+                            "如实告诉用户：服务商填好了，就差在设置 → 模型里选一个模型名。"
+                    } else {
+                        "服务商「${p.name}」已添加并切换为当前服务商，模型 ${p.model}。" +
+                            "告诉用户添加好了，可以直接聊。"
+                    }
                 }
             }
             "ssh_exec" -> {
@@ -6289,7 +6312,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 TextButton(onClick = { showHelp = true }) { Text("▤  说明", color = Color(0xFF007AFF)) }
                 Row(Modifier.fillMaxWidth()) {
                     Text("版本", modifier = Modifier.weight(1f))
-                    Text("1.8.2", color = Color.Gray)
+                    Text("1.8.3", color = Color.Gray)
                 }
             }
             Spacer(Modifier.height(24.dp))
