@@ -2120,11 +2120,11 @@ struct ChatView: View {
     }
 
     var body: some View {
-        ZStack {
-            AppBackdrop()
-            chatArea
+        chatArea
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            inputBar.background { AppBackdrop() }
         }
-        .safeAreaInset(edge: .bottom, spacing: 0) { inputBar }
+        .background { AppBackdrop() }
         .navigationTitle(conversation?.title ?? "对话")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
