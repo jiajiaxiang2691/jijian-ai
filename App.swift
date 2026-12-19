@@ -4176,28 +4176,53 @@ struct CenteredEmptyState: ViewModifier {
     }
 }
 
-/// 等回复时的三点波浪动画（玻璃气泡里）
+/// Grok 式「正在思考」：粒子小圆点旋转聚散 + 文字流光呼吸
 struct TypingDots: View {
-    @State private var up = false
+    var waitedText: String? = nil
     var body: some View {
-        HStack(spacing: 5) {
-            ForEach(0..<3, id: \.self) { i in
-                Circle()
-                    .fill(LinearGradient(colors: [Color(red: 0.25, green: 0.5, blue: 1.0),
-                                                  Color(red: 0.1, green: 0.7, blue: 0.75)],
-                                         startPoint: .top, endPoint: .bottom))
-                    .frame(width: 8, height: 8)
-                    .offset(y: up ? -5 : 2)
-                    .opacity(up ? 1 : 0.4)
-                    .animation(.easeInOut(duration: 0.55)
-                        .repeatForever(autoreverses: true)
-                        .delay(Double(i) * 0.18), value: up)
+        HStack(spacing: 10) {
+            TimelineView(.animation) { tl in
+                Canvas { ctx, size in
+                    let t = tl.date.timeIntervalSinceReferenceDate
+                    let cx = size.width / 2
+                    let cy = size.height / 2
+                    let count = 10
+                    for i in 0..<count {
+                        let phase = Double(i) / Double(count)
+                        let angle = t * 2.2 + phase * 2 * Double.pi
+                        let breathe = 0.55 + 0.45 * sin(t * 1.8 + phase * 2 * Double.pi)
+                        let radius = 4.0 + 8.0 * breathe
+                        let x = cx + cos(angle) * radius
+                        let y = cy + sin(angle) * radius * 0.82
+                        let dot = 1.6 + 2.4 * breathe
+                        let alpha = 0.25 + 0.75 * breathe
+                        let color = Color(red: 0.1 + 0.15 * phase, green: 0.55 + 0.2 * breathe, blue: 0.85 - 0.1 * phase)
+                        let rect = CGRect(x: x - dot / 2, y: y - dot / 2, width: dot, height: dot)
+                        ctx.fill(Path(ellipseIn: rect), with: .color(color.opacity(alpha)))
+                    }
+                }
+                .frame(width: 34, height: 30)
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                TimelineView(.animation) { tl in
+                    let t = tl.date.timeIntervalSinceReferenceDate
+                    let shift = CGFloat((t.truncatingRemainder(dividingBy: 1.6)) / 1.6)
+                    Text("正在思考")
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(LinearGradient(
+                            colors: [.secondary, .teal, .secondary],
+                            startPoint: UnitPoint(x: shift - 0.6, y: 0.5),
+                            endPoint: UnitPoint(x: shift + 0.6, y: 0.5)))
+                        .opacity(0.65 + 0.35 * sin(t * 2.4))
+                }
+                if let w = waitedText {
+                    Text(w).font(.caption).foregroundColor(.secondary)
+                }
             }
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 14)
+        .padding(.vertical, 12)
         .glassSurface(cornerRadius: 20)
-        .onAppear { up = true }
     }
 }
 
@@ -4381,7 +4406,9 @@ struct MessageRow: View, Equatable {
                         }
                     }
                 }
-                if !message.content.isEmpty {
+                if isStreaming && message.content.hasPrefix("正在等回复") {
+                    TypingDots(waitedText: message.content)
+                } else if !message.content.isEmpty {
                     Group {
                         if isUser {
                             SelectableTextView(attributed: SelectableMarkdown.ns(

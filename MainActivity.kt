@@ -49,6 +49,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -1627,29 +1628,52 @@ fun Modifier.glass(corner: Int = 20): Modifier = this
     )
 
 @Composable
-fun TypingDots() {
-    val transition = rememberInfiniteTransition(label = "dots")
+fun TypingDots(waitedText: String? = null) {
+    val transition = rememberInfiniteTransition(label = "thinking")
     val t by transition.animateFloat(
         initialValue = 0f, targetValue = (2 * Math.PI).toFloat(),
-        animationSpec = infiniteRepeatable(tween(1100, easing = LinearEasing), RepeatMode.Restart),
+        animationSpec = infiniteRepeatable(tween(2800, easing = LinearEasing), RepeatMode.Restart),
         label = "t"
     )
     Row(
         Modifier
             .glass(20)
-            .padding(horizontal = 16.dp, vertical = 14.dp),
-        horizontalArrangement = Arrangement.spacedBy(5.dp),
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        for (i in 0 until 3) {
-            val wave = kotlin.math.sin(t - i * 0.9f)
-            Box(
-                Modifier
-                    .offset(y = (-3.5f * wave).dp)
-                    .size(8.dp)
-                    .alpha(0.55f + 0.45f * wave)
-                    .background(UserGradient, CircleShape)
+        Canvas(Modifier.size(width = 34.dp, height = 30.dp)) {
+            val cx = size.width / 2f
+            val cy = size.height / 2f
+            val count = 10
+            for (i in 0 until count) {
+                val phase = i.toFloat() / count
+                val angle = t * 0.98f + phase * 2f * Math.PI.toFloat()
+                val breathe = 0.55f + 0.45f * kotlin.math.sin(t * 0.8f + phase * 2f * Math.PI.toFloat())
+                val radius = (4f + 8f * breathe) * density
+                val x = cx + kotlin.math.cos(angle) * radius
+                val y = cy + kotlin.math.sin(angle) * radius * 0.82f
+                val dot = (1.6f + 2.4f * breathe) * density / 2f
+                val alpha = 0.25f + 0.75f * breathe
+                val color = Color(
+                    red = 0.1f + 0.15f * phase,
+                    green = 0.55f + 0.2f * breathe,
+                    blue = 0.85f - 0.1f * phase,
+                    alpha = alpha
+                )
+                drawCircle(color = color, radius = dot, center = Offset(x, y))
+            }
+        }
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            val shimmer = 0.65f + 0.35f * kotlin.math.sin(t * 1.07f)
+            Text(
+                "正在思考",
+                fontSize = 16.sp,
+                color = Color(0.1f, 0.65f, 0.7f, shimmer)
             )
+            if (waitedText != null) {
+                Text(waitedText, fontSize = 12.sp, color = Color.Gray)
+            }
         }
     }
 }
@@ -5107,7 +5131,9 @@ fun MessageRow(message: ChatMessage, isStreaming: Boolean, onContinue: (() -> Un
                     }
                 }
             }
-            if (message.content.isNotEmpty()) {
+            if (isStreaming && message.content.startsWith("正在等回复")) {
+                TypingDots(waitedText = message.content)
+            } else if (message.content.isNotEmpty()) {
                 if (isUser) {
                     SelectionContainer {
                         Text(
@@ -6394,7 +6420,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 }) { Text("⇪  分享", color = Color(0xFF007AFF)) }
                 Row(Modifier.fillMaxWidth()) {
                     Text("版本", modifier = Modifier.weight(1f))
-                    Text("1.8.10", color = Color.Gray)
+                    Text("1.8.11", color = Color.Gray)
                 }
             }
             Spacer(Modifier.height(24.dp))
