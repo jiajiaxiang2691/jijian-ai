@@ -1656,7 +1656,7 @@ fun TypingDots(waitedText: String? = null) {
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(7.dp)
         ) {
-            Canvas(Modifier.size(22.dp)) {
+            Canvas(Modifier.size(18.dp)) {
                 val tt = t.toDouble()
                 val side = minOf(size.width, size.height).toDouble()
                 val cx = side / 2
@@ -1673,8 +1673,8 @@ fun TypingDots(waitedText: String? = null) {
                 val cyw = kotlin.math.cos(yaw)
                 data class Dot(val x: Double, val y: Double, val z: Double, val r: Double, val white: Double)
                 val dots = mutableListOf<Dot>()
-                val latRings = 17.0
-                val lonDensity = 44.0
+                val latRings = 9.0
+                val lonDensity = 18.0
                 for (li in 0..latRings.toInt()) {
                     val lat = -Math.PI / 2 + (li / latRings) * Math.PI
                     val cosLat = kotlin.math.cos(lat)
@@ -1700,8 +1700,8 @@ fun TypingDots(waitedText: String? = null) {
                                 x = cx + x1 * radius,
                                 y = cy - y1 * radius,
                                 z = z2,
-                                r = maxOf(0.3, (0.6 + 1.7 * depth + 1.0 * boost) * rs),
-                                white = 0.62 - 0.54 * depth
+                                r = maxOf(0.25, (0.5 + 1.1 * depth + 0.7 * boost) * rs),
+                                white = 0.78 - 0.38 * depth
                             )
                         )
                     }
@@ -1719,7 +1719,7 @@ fun TypingDots(waitedText: String? = null) {
             val phase = (kotlin.math.sin(t.toDouble() * 2.2) + 1) / 2
             Text(
                 "正在思考",
-                fontSize = 13.sp,
+                fontSize = 15.sp,
                 fontWeight = FontWeight.Medium,
                 style = TextStyle(
                     brush = Brush.horizontalGradient(
@@ -1732,8 +1732,8 @@ fun TypingDots(waitedText: String? = null) {
                 )
             )
         }
-        if (waitedText != null) {
-            Text(waitedText, fontSize = 12.sp, color = Color.Gray)
+        if (waitedText != null && waitedText.contains("有点慢")) {
+            Text(waitedText, fontSize = 11.sp, color = Color.Gray)
         }
     }
 }
@@ -3249,7 +3249,7 @@ fun MarkdownText(text: String, color: Color = if (AppDarkMode) Color(0xFFF2F2F2)
                             .horizontalScroll(rememberScrollState())
                             .padding(10.dp)
                     ) {
-                        Text(block.text, fontFamily = FontFamily.Monospace, fontSize = 13.sp, color = color)
+                        Text(block.text, fontFamily = FontFamily.Monospace, fontSize = 15.sp, color = color)
                     }
                     is MdBlock.Table -> Column(
                         Modifier
@@ -3268,7 +3268,7 @@ fun MarkdownText(text: String, color: Color = if (AppDarkMode) Color(0xFFF2F2F2)
                                     Text(
                                         inlineMarkdown(cell),
                                         color = color,
-                                        fontSize = 13.sp,
+                                        fontSize = 15.sp,
                                         fontWeight = if (i == 0) FontWeight.SemiBold else FontWeight.Normal,
                                         modifier = Modifier.weight(1f)
                                     )
@@ -4864,15 +4864,15 @@ Text("有什么想问的？", fontSize = 20.sp, fontWeight = FontWeight.SemiBold
 Spacer(Modifier.height(8.dp))
 Text(
 "${store.active.name} · ${store.active.model.ifEmpty { "未设置模型"}}",
-fontSize = 13.sp, color = Color.Gray
+fontSize = 15.sp, color = Color.Gray
 )
 val curPreset = conversation?.presetName
 if (!curPreset.isNullOrEmpty()) {
 Spacer(Modifier.height(6.dp))
-Text("当前助手：$curPreset", fontSize = 13.sp, color = Color(0xFF007AFF))
+Text("当前助手：$curPreset", fontSize = 15.sp, color = Color(0xFF007AFF))
 }
 Spacer(Modifier.height(16.dp))
-Text("选个助手开始", fontSize = 13.sp, color = Color.Gray)
+Text("选个助手开始", fontSize = 15.sp, color = Color.Gray)
 Spacer(Modifier.height(6.dp))
 PresetChips(store) { preset ->
 val conv = store.conversation(conversationID)
@@ -5205,7 +5205,7 @@ fun MessageRow(message: ChatMessage, isStreaming: Boolean, onContinue: (() -> Un
                     ) {
                         Text(
                             if (message.content.isEmpty() && isStreaming) "思考中…" else "思考过程",
-                            fontSize = 13.sp, color = Color.Gray,
+                            fontSize = 15.sp, color = Color.Gray,
                             modifier = Modifier.weight(1f)
                         )
                         Text(if (expanded) "⌄" else "›", color = Color.Gray)
@@ -5222,7 +5222,7 @@ fun MessageRow(message: ChatMessage, isStreaming: Boolean, onContinue: (() -> Un
                                 .verticalScroll(scroll)
                         ) {
                             SelectionContainer {
-                                Text(reasoning, fontSize = 13.sp, color = Color.Gray)
+                                Text(reasoning, fontSize = 15.sp, color = Color.Gray)
                             }
                         }
                     }
@@ -5239,9 +5239,9 @@ fun MessageRow(message: ChatMessage, isStreaming: Boolean, onContinue: (() -> Un
                     ) {
                         Text(
                             if (isStreaming) "正在执行 · 已 ${steps.size} 步" else "执行了 ${steps.size} 步",
-                            fontSize = 13.sp, color = Color.Gray
+                            fontSize = 15.sp, color = Color.Gray
                         )
-                        Text(if (showSteps) "⌄" else "›", fontSize = 13.sp, color = Color.Gray)
+                        Text(if (showSteps) "⌄" else "›", fontSize = 15.sp, color = Color.Gray)
                     }
                     if (showSteps) {
                         for (step in steps) {
@@ -5529,7 +5529,7 @@ fun VideoPlayerDialog(fileName: String, onDismiss: () -> Unit) {
 fun SectionCard(title: String, footer: String? = null, content: @Composable () -> Unit) {
     Column(Modifier.fillMaxWidth()) {
         if (title.isNotEmpty()) {
-            Text(title, fontSize = 13.sp, color = Color.Gray, modifier = Modifier.padding(start = 4.dp, bottom = 6.dp))
+            Text(title, fontSize = 15.sp, color = Color.Gray, modifier = Modifier.padding(start = 4.dp, bottom = 6.dp))
         }
         Column(
             Modifier
@@ -5896,7 +5896,7 @@ fun SSHTerminalDialog(store: Store, server: SSHServer, onDismiss: () -> Unit) {
                     SelectionContainer {
                         Text(
                             output.ifEmpty { "连接中…" },
-                            fontSize = 13.sp,
+                            fontSize = 15.sp,
                             fontFamily = FontFamily.Monospace,
                             modifier = Modifier.fillMaxSize().verticalScroll(scrollState)
                         )
@@ -6006,7 +6006,7 @@ fun LinuxTerminalDialog(store: Store, onDismiss: () -> Unit) {
                     SelectionContainer {
                         Text(
                             output.ifEmpty { "输入命令回车执行，比如 ls -la" },
-                            fontSize = 13.sp,
+                            fontSize = 15.sp,
                             fontFamily = FontFamily.Monospace,
                             modifier = Modifier.fillMaxSize().verticalScroll(scrollState)
                         )
@@ -6020,7 +6020,7 @@ fun LinuxTerminalDialog(store: Store, onDismiss: () -> Unit) {
                 ) {
                     for (cmd in shortcuts) {
                         Text(
-                            cmd, fontSize = 13.sp, color = Color(0xFF007AFF),
+                            cmd, fontSize = 15.sp, color = Color(0xFF007AFF),
                             fontFamily = FontFamily.Monospace,
                             modifier = Modifier.glass(12)
                                 .clickable(enabled = !busy) { runCommand(cmd) }
@@ -6028,7 +6028,7 @@ fun LinuxTerminalDialog(store: Store, onDismiss: () -> Unit) {
                         )
                     }
                     Text(
-                        "clear", fontSize = 13.sp, color = Color(0xFF007AFF),
+                        "clear", fontSize = 15.sp, color = Color(0xFF007AFF),
                         fontFamily = FontFamily.Monospace,
                         modifier = Modifier.glass(12)
                             .clickable(enabled = !busy) { runCommand("clear") }
@@ -6036,7 +6036,7 @@ fun LinuxTerminalDialog(store: Store, onDismiss: () -> Unit) {
                     )
                     if (lastCommand.isNotEmpty()) {
                         Text(
-                            "↑ 上一条", fontSize = 13.sp, color = Color(0xFF007AFF),
+                            "↑ 上一条", fontSize = 15.sp, color = Color(0xFF007AFF),
                             modifier = Modifier.glass(12)
                                 .clickable(enabled = !busy) { input = lastCommand }
                                 .padding(horizontal = 10.dp, vertical = 6.dp)
@@ -6218,7 +6218,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                         .clickable { addingProvider = true }
                         .padding(vertical = 8.dp)
                 )
-                Text("聊天模型", fontSize = 13.sp, color = Color.Gray,
+                Text("聊天模型", fontSize = 15.sp, color = Color.Gray,
                     modifier = Modifier.padding(top = 10.dp, bottom = 4.dp))
                 PlainField(store.active.model,
                     { v -> store.updateActive { it.copy(model = v) } },
@@ -6323,7 +6323,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                         color = Color.Gray
                     )
                 }
-                Text("助手预设", fontSize = 13.sp, color = Color.Gray,
+                Text("助手预设", fontSize = 15.sp, color = Color.Gray,
                     modifier = Modifier.padding(top = 10.dp, bottom = 4.dp))
                 Text("在主页或新对话页点选助手，就按它的身份开新对话。", fontSize = 12.sp, color = Color.Gray,
                     modifier = Modifier.padding(bottom = 4.dp))
@@ -6355,7 +6355,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                         .clickable { showAddPreset = true }
                         .padding(vertical = 8.dp)
                 )
-                Text("长期记忆", fontSize = 13.sp, color = Color.Gray,
+                Text("长期记忆", fontSize = 15.sp, color = Color.Gray,
                     modifier = Modifier.padding(top = 10.dp, bottom = 4.dp))
                 Text("打开后每轮聊天都会带上这些事。聊天里说「记住：…」也会自动存进来。", fontSize = 12.sp, color = Color.Gray,
                     modifier = Modifier.padding(bottom = 4.dp))
@@ -6550,7 +6550,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 }) { Text("⇪  分享", color = Color(0xFF007AFF)) }
                 Row(Modifier.fillMaxWidth()) {
                     Text("版本", modifier = Modifier.weight(1f))
-                    Text("1.8.13", color = Color.Gray)
+                    Text("1.8.14", color = Color.Gray)
                 }
             }
             Spacer(Modifier.height(24.dp))
