@@ -3227,12 +3227,55 @@ enum BackgroundKeeper {
         taskID = UIApplication.shared.beginBackgroundTask(withName: "jijian-generate") {
             end()
         }
+        SilentAudioKeeper.start()
     }
     static func end() {
+        SilentAudioKeeper.stop()
         if taskID != .invalid {
             UIApplication.shared.endBackgroundTask(taskID)
             taskID = .invalid
         }
+    }
+}
+
+/// 无声音频保活：生成期间循环播放静音，切后台不被系统挂起；mixWithOthers 不打断用户音乐
+enum SilentAudioKeeper {
+    private static var player: AVAudioPlayer?
+    static func start() {
+        guard player == nil else { return }
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            try session.setActive(true)
+            let p = try AVAudioPlayer(data: silentWAV())
+            p.numberOfLoops = -1
+            p.volume = 0.01
+            p.prepareToPlay()
+            p.play()
+            player = p
+        } catch {
+            player = nil
+        }
+    }
+    static func stop() {
+        player?.stop()
+        player = nil
+        try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+    }
+    /// 1 秒 8000Hz 16bit 单声道静音 WAV（内存生成，不带资源文件）
+    private static func silentWAV() -> Data {
+        let sampleRate = 8000
+        let dataSize = sampleRate * 2
+        var d = Data()
+        func str(_ s: String) { d.append(s.data(using: .ascii)!) }
+        func u32(_ v: UInt32) { var x = v.littleEndian; d.append(Data(bytes: &x, count: 4)) }
+        func u16(_ v: UInt16) { var x = v.littleEndian; d.append(Data(bytes: &x, count: 2)) }
+        str("RIFF"); u32(UInt32(36 + dataSize)); str("WAVE")
+        str("fmt "); u32(16); u16(1); u16(1)
+        u32(UInt32(sampleRate)); u32(UInt32(sampleRate * 2)); u16(2); u16(16)
+        str("data"); u32(UInt32(dataSize))
+        d.append(Data(count: dataSize))
+        return d
     }
 }
 

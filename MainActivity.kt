@@ -5,6 +5,13 @@ package com.jiajiaxiang.skchat
 
 import android.Manifest
 import android.app.Activity
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.Service
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.IBinder
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -3805,6 +3812,52 @@ val HELP_SECTIONS = listOf(
     "反馈与分享" to "设置 → 关于：点「反馈」提交问题，写清怎么复现；点「分享」把下载链接发给朋友。"
 )
 
+// MARK: - 后台运行：生成期间前台服务保活，切后台不被系统杀掉
+class GenerateForegroundService : Service() {
+override fun onBind(intent: Intent?): IBinder? = null
+override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+val nm = getSystemService(NotificationManager::class.java)
+if (Build.VERSION.SDK_INT >= 26) {
+nm.createNotificationChannel(
+NotificationChannel("generate", "生成中", NotificationManager.IMPORTANCE_LOW)
+)
+}
+val builder = if (Build.VERSION.SDK_INT >= 26) {
+Notification.Builder(this, "generate")
+} else {
+@Suppress("DEPRECATION") Notification.Builder(this)
+}
+val notif = builder
+.setContentTitle("极简AI正在生成…")
+.setContentText("切到后台也会继续，生成完自动停")
+.setSmallIcon(android.R.drawable.stat_notify_sync)
+.setOngoing(true)
+.build()
+if (Build.VERSION.SDK_INT >= 34) {
+startForeground(1001, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+} else {
+startForeground(1001, notif)
+}
+return START_NOT_STICKY
+}
+}
+
+object BgKeepAlive {
+fun start(ctx: Context) {
+try {
+val i = Intent(ctx, GenerateForegroundService::class.java)
+if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i) else ctx.startService(i)
+} catch (e: Exception) {
+}
+}
+fun stop(ctx: Context) {
+try {
+ctx.stopService(Intent(ctx, GenerateForegroundService::class.java))
+} catch (e: Exception) {
+}
+}
+}
+
 object AppScope {
 val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 }
@@ -3948,6 +4001,7 @@ val client = store.clientFor(store.active)
 val model = store.active.model.trimmed()
 val effort = store.reasoningEffort
 
+BgKeepAlive.start(ctx)
 streamJob = scope.launch {
 // 文字平滑吐出：接口一口气给一大段时先攒着，再一小截一小截往外放，
 // 积压越多放得越快，不拖慢整体，但不再整段突然蹦出来
@@ -4125,6 +4179,7 @@ conv2.updated = System.currentTimeMillis()
 }
 store.touchConversations()
 streamJob = null
+BgKeepAlive.stop(ctx)
 }
 }
 
@@ -4156,6 +4211,7 @@ val chosen = if (VideoModelPicker.keywords.any { rawChosen.lowercase().contains(
 val size = videoSize
 val seconds = videoSeconds
 
+BgKeepAlive.start(ctx)
 streamJob = scope.launch {
 try {
 var model = chosen
@@ -4201,6 +4257,7 @@ if (!foundAny) {
 updateMessage(replyID) { it.content = "没有可用的视频模型"}
 store.touchConversations()
 streamJob = null
+BgKeepAlive.stop(ctx)
 return@launch
 }
 }
@@ -4238,6 +4295,7 @@ updateMessage(replyID) { it.content = "视频没生成出来，看上面的错�
 }
 store.touchConversations()
 streamJob = null
+BgKeepAlive.stop(ctx)
 }
 }
 
@@ -4297,6 +4355,7 @@ val title = conv.title
 val client = store.clientFor(store.active)
 val model = store.active.model.trimmed()
 
+BgKeepAlive.start(ctx)
 streamJob = scope.launch {
 val out = StringBuilder()
 try {
@@ -4321,6 +4380,7 @@ updateMessage(replyID) { it.content = "文件没做出来，看上面的错误�
 }
 store.touchConversations()
 streamJob = null
+BgKeepAlive.stop(ctx)
 }
 }
 
@@ -4349,6 +4409,7 @@ var client = store.clientFor(ip)
 val rawChosen = (ip.imageModel ?: "").trimmed()
 val chosen = if (ImageModelPicker.keywords.any { rawChosen.lowercase().contains(it) }) rawChosen else ""
 
+BgKeepAlive.start(ctx)
 streamJob = scope.launch {
 try {
 var model = chosen
@@ -4403,6 +4464,7 @@ updateMessage(replyID) { it.content = "图片没弄来，可能是网络问题�
 }
 store.touchConversations()
 streamJob = null
+BgKeepAlive.stop(ctx)
 return@launch
 }
 }
@@ -4429,6 +4491,7 @@ updateMessage(replyID) { it.content = "图片没弄来，看上面的错误提�
 }
 store.touchConversations()
 streamJob = null
+BgKeepAlive.stop(ctx)
 }
 }
 
@@ -6420,7 +6483,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 }) { Text("⇪  分享", color = Color(0xFF007AFF)) }
                 Row(Modifier.fillMaxWidth()) {
                     Text("版本", modifier = Modifier.weight(1f))
-                    Text("1.8.11", color = Color.Gray)
+                    Text("1.8.12", color = Color.Gray)
                 }
             }
             Spacer(Modifier.height(24.dp))
