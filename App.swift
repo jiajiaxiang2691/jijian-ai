@@ -4201,6 +4201,94 @@ struct TypingDots: View {
     }
 }
 
+
+/// 可靠选中复制：UITextView 原生选字（SwiftUI textSelection 在玻璃气泡+手势下失效）
+struct SelectableTextView: UIViewRepresentable {
+    let attributed: NSAttributedString
+    func makeUIView(context: Context) -> UITextView {
+        let v = UITextView()
+        v.isEditable = false
+        v.isSelectable = true
+        v.isScrollEnabled = false
+        v.backgroundColor = .clear
+        v.textContainerInset = .zero
+        v.textContainer.lineFragmentPadding = 0
+        v.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        return v
+    }
+    func updateUIView(_ v: UITextView, context: Context) {
+        if v.attributedText != attributed { v.attributedText = attributed }
+    }
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITextView, context: Context) -> CGSize? {
+        let w = proposal.width ?? 300
+        let size = uiView.sizeThatFits(CGSize(width: w, height: .greatestFiniteMagnitude))
+        return CGSize(width: w, height: ceil(size.height))
+    }
+}
+
+enum SelectableMarkdown {
+    static func ns(_ s: String, base: UIFont, color: UIColor, linkColor: UIColor) -> NSAttributedString {
+        let out = NSMutableAttributedString()
+        for (i, rawLine) in s.components(separatedBy: "\n").enumerated() {
+            if i > 0 { out.append(NSAttributedString(string: "\n")) }
+            var line = rawLine
+            var font = base
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("#") {
+                let level = trimmed.prefix { $0 == "#" }.count
+                if level <= 6 {
+                    line = String(trimmed.dropFirst(level)).trimmingCharacters(in: .whitespaces)
+                    font = UIFont.systemFont(ofSize: level <= 1 ? 20 : level == 2 ? 17 : 15, weight: .bold)
+                }
+            } else if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("+ ") {
+                line = "• " + String(trimmed.dropFirst(2))
+            } else if trimmed.hasPrefix("> ") {
+                line = String(trimmed.dropFirst(2))
+            }
+            out.append(inline(line, font: font, color: color, linkColor: linkColor))
+        }
+        let para = NSMutableParagraphStyle()
+        para.lineSpacing = 3
+        out.addAttribute(.paragraphStyle, value: para, range: NSRange(location: 0, length: out.length))
+        return out
+    }
+
+    private static func inline(_ s: String, font: UIFont, color: UIColor, linkColor: UIColor) -> NSAttributedString {
+        let attr = MarkdownText.inline(s)
+        let ns = NSMutableAttributedString(attributedString: NSAttributedString(attr))
+        let full = NSRange(location: 0, length: ns.length)
+        ns.addAttribute(.foregroundColor, value: color, range: full)
+        // 按 Markdown 意图补字体：粗体/斜体/等宽
+        var offset = 0
+        for run in attr.runs {
+            let len = String(attr[run.range].characters).utf16.count
+            let range = NSRange(location: offset, length: len)
+            var f = font
+            if let intent = run.inlinePresentationIntent {
+                if intent.contains(.code) {
+                    f = UIFont.monospacedSystemFont(ofSize: font.pointSize - 1, weight: .regular)
+                } else {
+                    var traits: UIFontDescriptor.SymbolicTraits = []
+                    if intent.contains(.stronglyEmphasized) { traits.insert(.traitBold) }
+                    if intent.contains(.emphasized) { traits.insert(.traitItalic) }
+                    if !traits.isEmpty, let d = font.fontDescriptor.withSymbolicTraits(traits) {
+                        f = UIFont(descriptor: d, size: font.pointSize)
+                    }
+                }
+            }
+            if range.length > 0 { ns.addAttribute(.font, value: f, range: range) }
+            if let link = run.link, range.length > 0 {
+                ns.addAttribute(.link, value: link, range: range)
+                ns.addAttribute(.foregroundColor, value: linkColor, range: range)
+                ns.addAttribute(.underlineStyle, value: NSUnderlineStyle.single.rawValue, range: range)
+            }
+            offset += len
+        }
+        if offset == 0 && ns.length > 0 { ns.addAttribute(.font, value: font, range: full) }
+        return ns
+    }
+}
+
 struct MessageRow: View, Equatable {
     static func == (a: MessageRow, b: MessageRow) -> Bool {
         a.message == b.message && a.isStreaming == b.isStreaming && a.isSpeaking == b.isSpeaking
@@ -4296,9 +4384,10 @@ struct MessageRow: View, Equatable {
                 if !message.content.isEmpty {
                     Group {
                         if isUser {
-                            Text(Self.render(message.content))
-                                .tint(.white)
-                                .textSelection(.enabled)
+                            SelectableTextView(attributed: SelectableMarkdown.ns(
+                                message.content,
+                                base: UIFont.systemFont(ofSize: 17),
+                                color: .white, linkColor: .white))
                                 .padding(.horizontal, 14)
                                 .padding(.vertical, 10)
                                 .foregroundColor(.white)
@@ -4307,16 +4396,26 @@ struct MessageRow: View, Equatable {
                                                            startPoint: .topLeading, endPoint: .bottomTrailing),
                                             in: RoundedRectangle(cornerRadius: 20))
                         } else {
-                            // 长按留给选中文字复制，不挂 contextMenu 抢长按；双击朗读
-                            MarkdownText(text: message.content)
-                                .textSelection(.enabled)
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 10)
-                                .glassSurface(cornerRadius: 20)
-                                .onTapGesture(count: 2) {
+                            // UITextView 原生选字复制；朗读用右下小喇叭，不挂手势抢长按
+                            VStack(alignment: .trailing, spacing: 2) {
+                                SelectableTextView(attributed: SelectableMarkdown.ns(
+                                    message.content,
+                                    base: UIFont.systemFont(ofSize: 17),
+                                    color: UIColor.label, linkColor: UIColor.systemBlue))
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                Button {
                                     SpeechSpeaker.shared.toggle(messageID: message.id,
                                                                 text: message.content)
+                                } label: {
+                                    Image(systemName: isSpeaking ? "stop.circle" : "speaker.wave.2")
+                                        .font(.footnote)
+                                        .foregroundColor(.secondary)
                                 }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .glassSurface(cornerRadius: 20)
                         }
                     }
                 } else if isStreaming && (message.reasoning ?? "").isEmpty {

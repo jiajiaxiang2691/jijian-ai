@@ -5119,18 +5119,22 @@ fun MessageRow(message: ChatMessage, isStreaming: Boolean, onContinue: (() -> Un
                         )
                     }
                 } else {
-                    // 长按留给 SelectionContainer 选中文字复制，不挂长按菜单；双击朗读
-                    Box(
+                    // 长按留给 SelectionContainer 选中复制，不挂 combinedClickable 抢长按；朗读用小喇叭
+                    Column(
                         Modifier
                             .glass(20)
                             .animateContentSize()
-                            .combinedClickable(
-                                onClick = {},
-                                onDoubleClick = { Speaker.toggle(ctx, message.id, message.content) }
-                            )
                             .padding(horizontal = 14.dp, vertical = 10.dp)
                     ) {
                         MarkdownText(message.content)
+                        Text(
+                            "🔊",
+                            fontSize = 14.sp,
+                            modifier = Modifier
+                                .align(Alignment.End)
+                                .clickable { Speaker.toggle(ctx, message.id, message.content) }
+                                .padding(top = 2.dp)
+                        )
                     }
                 }
             } else if (isStreaming && reasoning.isNullOrEmpty()) {
@@ -6390,7 +6394,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 }) { Text("⇪  分享", color = Color(0xFF007AFF)) }
                 Row(Modifier.fillMaxWidth()) {
                     Text("版本", modifier = Modifier.weight(1f))
-                    Text("1.8.9", color = Color.Gray)
+                    Text("1.8.10", color = Color.Gray)
                 }
             }
             Spacer(Modifier.height(24.dp))
