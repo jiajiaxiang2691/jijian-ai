@@ -141,6 +141,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
@@ -1634,53 +1635,105 @@ fun Modifier.glass(corner: Int = 20): Modifier = this
         RoundedCornerShape(corner.dp)
     )
 
+// ThinkingOrbs 式「正在思考」：灰度圆点 3D 小球 + 灰字流光，无气泡。
+// 算法源自 ThinkingOrbs（MIT，github.com/haplollc/ThinkingOrbs，
+// 其 globe 模式：经纬点阵球面 + 旋转倾斜投影 + 深度明暗 + z 排序），
+// 在此精简移植，参数与 iOS 一致。
 @Composable
 fun TypingDots(waitedText: String? = null) {
-    val transition = rememberInfiniteTransition(label = "thinking")
+    val transition = rememberInfiniteTransition(label = "thinkingOrb")
     val t by transition.animateFloat(
-        initialValue = 0f, targetValue = (2 * Math.PI).toFloat(),
-        animationSpec = infiniteRepeatable(tween(2800, easing = LinearEasing), RepeatMode.Restart),
+        initialValue = 0f,
+        targetValue = (2 * Math.PI).toFloat(),
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 12566, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
         label = "t"
     )
-    Row(
-        Modifier
-            .glass(20)
-            .padding(horizontal = 16.dp, vertical = 12.dp),
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Canvas(Modifier.size(width = 34.dp, height = 30.dp)) {
-            val cx = size.width / 2f
-            val cy = size.height / 2f
-            val count = 10
-            for (i in 0 until count) {
-                val phase = i.toFloat() / count
-                val angle = t * 0.98f + phase * 2f * Math.PI.toFloat()
-                val breathe = 0.55f + 0.45f * kotlin.math.sin(t * 0.8f + phase * 2f * Math.PI.toFloat())
-                val radius = (4f + 8f * breathe) * density
-                val x = cx + kotlin.math.cos(angle) * radius
-                val y = cy + kotlin.math.sin(angle) * radius * 0.82f
-                val dot = (1.6f + 2.4f * breathe) * density / 2f
-                val alpha = 0.25f + 0.75f * breathe
-                val color = Color(
-                    red = 0.1f + 0.15f * phase,
-                    green = 0.55f + 0.2f * breathe,
-                    blue = 0.85f - 0.1f * phase,
-                    alpha = alpha
-                )
-                drawCircle(color = color, radius = dot, center = Offset(x, y))
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp)
+        ) {
+            Canvas(Modifier.size(22.dp)) {
+                val tt = t.toDouble()
+                val side = minOf(size.width, size.height).toDouble()
+                val cx = side / 2
+                val cy = side / 2
+                val radius = (side / 2) * 0.82
+                val spin = 0.5
+                val yaw = tt * spin
+                val tilt = 0.4 + 0.06 * kotlin.math.sin(tt * 0.35)
+                val scan = tt * (spin + (1.7 - spin) * 1.0)
+                val rs = Math.pow(side / 300, 0.6)
+                val st = kotlin.math.sin(tilt)
+                val ct = kotlin.math.cos(tilt)
+                val sy = kotlin.math.sin(yaw)
+                val cyw = kotlin.math.cos(yaw)
+                data class Dot(val x: Double, val y: Double, val z: Double, val r: Double, val white: Double)
+                val dots = mutableListOf<Dot>()
+                val latRings = 17.0
+                val lonDensity = 44.0
+                for (li in 0..latRings.toInt()) {
+                    val lat = -Math.PI / 2 + (li / latRings) * Math.PI
+                    val cosLat = kotlin.math.cos(lat)
+                    val sinLat = kotlin.math.sin(lat)
+                    val lonCount = maxOf(1, Math.floor(Math.abs(cosLat) * lonDensity + 0.5).toInt())
+                    for (lj in 0 until lonCount) {
+                        val lon = (lj.toDouble() / lonCount) * 2 * Math.PI
+                        val x = cosLat * kotlin.math.cos(lon)
+                        val y = sinLat
+                        val z = cosLat * kotlin.math.sin(lon)
+                        val x1 = x * cyw + z * sy
+                        val z1 = -x * sy + z * cyw
+                        val y1 = y * ct - z1 * st
+                        val z2 = y * st + z1 * ct
+                        val depth = (z2 + 1) / 2
+                        val d = Math.atan2(
+                            kotlin.math.sin(lon + tt * spin - scan),
+                            kotlin.math.cos(lon + tt * spin - scan)
+                        )
+                        val boost = Math.exp(-(d * d) / 0.18) * maxOf(0.0, z2)
+                        dots.add(
+                            Dot(
+                                x = cx + x1 * radius,
+                                y = cy - y1 * radius,
+                                z = z2,
+                                r = maxOf(0.3, (0.6 + 1.7 * depth + 1.0 * boost) * rs),
+                                white = 0.62 - 0.54 * depth
+                            )
+                        )
+                    }
+                }
+                dots.sortBy { it.z }
+                for (dot in dots) {
+                    val v = if (AppDarkMode) 1 - dot.white else dot.white
+                    drawCircle(
+                        color = Color(v.toFloat(), v.toFloat(), v.toFloat()),
+                        radius = dot.r.toFloat(),
+                        center = Offset(dot.x.toFloat(), dot.y.toFloat())
+                    )
+                }
             }
-        }
-        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            val shimmer = 0.65f + 0.35f * kotlin.math.sin(t * 1.07f)
+            val phase = (kotlin.math.sin(t.toDouble() * 2.2) + 1) / 2
             Text(
                 "正在思考",
-                fontSize = 16.sp,
-                color = Color(0.1f, 0.65f, 0.7f, shimmer)
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+                style = TextStyle(
+                    brush = Brush.horizontalGradient(
+                        colors = listOf(
+                            Color.Gray.copy(alpha = (0.45 + 0.35 * phase).toFloat()),
+                            Color.Gray.copy(alpha = 0.95f),
+                            Color.Gray.copy(alpha = (0.45 + 0.35 * (1 - phase)).toFloat())
+                        )
+                    )
+                )
             )
-            if (waitedText != null) {
-                Text(waitedText, fontSize = 12.sp, color = Color.Gray)
-            }
+        }
+        if (waitedText != null) {
+            Text(waitedText, fontSize = 12.sp, color = Color.Gray)
         }
     }
 }
@@ -5177,18 +5230,32 @@ fun MessageRow(message: ChatMessage, isStreaming: Boolean, onContinue: (() -> Un
             }
             val steps = message.toolSteps
             if (!steps.isNullOrEmpty()) {
+                var showSteps by remember(message.id) { mutableStateOf(false) }
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    for (step in steps) {
-                        val parts = step.split("|", limit = 2)
-                        Row(
-                            Modifier.glass(999).padding(horizontal = 12.dp, vertical = 7.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Text(stepIcon(parts[0]), fontSize = 13.sp)
-                            Text(parts[0], fontSize = 14.sp)
-                            if (parts.size > 1) {
-                                Text("${parts[1]}s", fontSize = 14.sp, color = Color.Gray)
+                    Row(
+                        Modifier.clickable { showSteps = !showSteps }.padding(vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            if (isStreaming) "正在执行 · 已 ${steps.size} 步" else "执行了 ${steps.size} 步",
+                            fontSize = 13.sp, color = Color.Gray
+                        )
+                        Text(if (showSteps) "⌄" else "›", fontSize = 13.sp, color = Color.Gray)
+                    }
+                    if (showSteps) {
+                        for (step in steps) {
+                            val parts = step.split("|", limit = 2)
+                            Row(
+                                Modifier.glass(999).padding(horizontal = 12.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(stepIcon(parts[0]), fontSize = 13.sp)
+                                Text(parts[0], fontSize = 14.sp)
+                                if (parts.size > 1) {
+                                    Text("${parts[1]}s", fontSize = 14.sp, color = Color.Gray)
+                                }
                             }
                         }
                     }
@@ -6483,7 +6550,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 }) { Text("⇪  分享", color = Color(0xFF007AFF)) }
                 Row(Modifier.fillMaxWidth()) {
                     Text("版本", modifier = Modifier.weight(1f))
-                    Text("1.8.12", color = Color.Gray)
+                    Text("1.8.13", color = Color.Gray)
                 }
             }
             Spacer(Modifier.height(24.dp))

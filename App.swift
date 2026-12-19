@@ -4219,53 +4219,92 @@ struct CenteredEmptyState: ViewModifier {
     }
 }
 
-/// Grok 式「正在思考」：粒子小圆点旋转聚散 + 文字流光呼吸
+/// ThinkingOrbs 式「正在思考」：灰度圆点 3D 小球 + 灰字流光，无气泡。
+/// 算法源自 ThinkingOrbs（MIT，github.com/haplollc/ThinkingOrbs，
+/// 其 globe 模式：经纬点阵球面 + 旋转倾斜投影 + 深度明暗 + z 排序），
+/// 在此精简改写，参数与安卓一致。
 struct TypingDots: View {
     var waitedText: String? = nil
+    @Environment(\.colorScheme) private var colorScheme
     var body: some View {
-        HStack(spacing: 10) {
-            TimelineView(.animation) { tl in
-                Canvas { ctx, size in
-                    let t = tl.date.timeIntervalSinceReferenceDate
-                    let cx = size.width / 2
-                    let cy = size.height / 2
-                    let count = 10
-                    for i in 0..<count {
-                        let phase = Double(i) / Double(count)
-                        let angle = t * 2.2 + phase * 2 * Double.pi
-                        let breathe = 0.55 + 0.45 * sin(t * 1.8 + phase * 2 * Double.pi)
-                        let radius = 4.0 + 8.0 * breathe
-                        let x = cx + cos(angle) * radius
-                        let y = cy + sin(angle) * radius * 0.82
-                        let dot = 1.6 + 2.4 * breathe
-                        let alpha = 0.25 + 0.75 * breathe
-                        let color = Color(red: 0.1 + 0.15 * phase, green: 0.55 + 0.2 * breathe, blue: 0.85 - 0.1 * phase)
-                        let rect = CGRect(x: x - dot / 2, y: y - dot / 2, width: dot, height: dot)
-                        ctx.fill(Path(ellipseIn: rect), with: .color(color.opacity(alpha)))
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 7) {
+                TimelineView(.animation) { context in
+                    Canvas { ctx, size in
+                        drawOrb(ctx: ctx, size: size, t: context.date.timeIntervalSinceReferenceDate)
                     }
                 }
-                .frame(width: 34, height: 30)
-            }
-            VStack(alignment: .leading, spacing: 2) {
-                TimelineView(.animation) { tl in
-                    let t = tl.date.timeIntervalSinceReferenceDate
-                    let shift = CGFloat((t.truncatingRemainder(dividingBy: 1.6)) / 1.6)
+                .frame(width: 22, height: 22)
+                TimelineView(.animation) { context in
+                    let t = context.date.timeIntervalSinceReferenceDate
+                    let phase = (sin(t * 2.2) + 1) / 2
                     Text("正在思考")
-                        .font(.system(size: 16, weight: .medium))
+                        .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(LinearGradient(
-                            colors: [.secondary, .teal, .secondary],
-                            startPoint: UnitPoint(x: shift - 0.6, y: 0.5),
-                            endPoint: UnitPoint(x: shift + 0.6, y: 0.5)))
-                        .opacity(0.65 + 0.35 * sin(t * 2.4))
+                            colors: [
+                                Color.gray.opacity(0.45 + 0.35 * phase),
+                                Color.gray.opacity(0.95),
+                                Color.gray.opacity(0.45 + 0.35 * (1 - phase)),
+                            ],
+                            startPoint: .leading,
+                            endPoint: .trailing))
                 }
-                if let w = waitedText {
-                    Text(w).font(.caption).foregroundColor(.secondary)
-                }
+            }
+            if let w = waitedText {
+                Text(w).font(.caption).foregroundColor(.secondary)
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
-        .glassSurface(cornerRadius: 20)
+    }
+
+    private func drawOrb(ctx: GraphicsContext, size: CGSize, t: Double) {
+        let side = Double(min(size.width, size.height))
+        let cx = side / 2
+        let cy = side / 2
+        let radius = (side / 2) * 0.82
+        let spin = 0.5
+        let yaw = t * spin
+        let tilt = 0.4 + 0.06 * sin(t * 0.35)
+        let scan = t * (spin + (1.7 - spin) * 1.0)
+        let rs = pow(side / 300, 0.6)
+        let st = sin(tilt)
+        let ct = cos(tilt)
+        let sy = sin(yaw)
+        let cyw = cos(yaw)
+        struct Dot { let x: Double; let y: Double; let z: Double; let r: Double; let white: Double }
+        var dots: [Dot] = []
+        let latRings = 17.0
+        let lonDensity = 44.0
+        for li in 0...Int(latRings) {
+            let lat = -Double.pi / 2 + (Double(li) / latRings) * Double.pi
+            let cosLat = cos(lat)
+            let sinLat = sin(lat)
+            let lonCount = max(1, Int((abs(cosLat) * lonDensity + 0.5).rounded(.down)))
+            for lj in 0..<lonCount {
+                let lon = (Double(lj) / Double(lonCount)) * 2 * Double.pi
+                let x = cosLat * cos(lon)
+                let y = sinLat
+                let z = cosLat * sin(lon)
+                let x1 = x * cyw + z * sy
+                let z1 = -x * sy + z * cyw
+                let y1 = y * ct - z1 * st
+                let z2 = y * st + z1 * ct
+                let depth = (z2 + 1) / 2
+                let d = atan2(sin(lon + t * spin - scan), cos(lon + t * spin - scan))
+                let boost = exp(-(d * d) / 0.18) * max(0, z2)
+                dots.append(Dot(
+                    x: cx + x1 * radius,
+                    y: cy - y1 * radius,
+                    z: z2,
+                    r: max(0.3, (0.6 + 1.7 * depth + 1.0 * boost) * rs),
+                    white: 0.62 - 0.54 * depth))
+            }
+        }
+        dots.sort { $0.z < $1.z }
+        for dot in dots {
+            let v = colorScheme == .dark ? 1 - dot.white : dot.white
+            let rect = CGRect(x: dot.x - dot.r, y: dot.y - dot.r, width: dot.r * 2, height: dot.r * 2)
+            ctx.fill(Path(ellipseIn: rect), with: .color(Color(white: v)))
+        }
     }
 }
 
@@ -4368,6 +4407,7 @@ struct MessageRow: View, Equatable {
     let onDelete: () -> Void
     var isSpeaking: Bool = false
     @State private var showReasoning = false
+    @State private var showSteps = false
     @State private var copied = false
 
     private var isUser: Bool { message.role == "user" }
@@ -4429,23 +4469,38 @@ struct MessageRow: View, Equatable {
                 }
                 if let steps = message.toolSteps, !steps.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
-                        ForEach(Array(steps.enumerated()), id: \.offset) { _, step in
-                            let parts = step.split(separator: "|", maxSplits: 1).map(String.init)
-                            HStack(spacing: 6) {
-                                Image(systemName: Self.stepIcon(parts.first ?? ""))
-                                    .font(.caption)
-                                    .foregroundColor(.teal)
-                                Text(parts.first ?? step)
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.2)) { showSteps.toggle() }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(isStreaming ? "正在执行 · 已 \(steps.count) 步" : "执行了 \(steps.count) 步")
                                     .font(.footnote)
-                                if parts.count > 1 {
-                                    Text("\(parts[1])s")
-                                        .font(.footnote)
-                                        .foregroundColor(.secondary)
-                                }
+                                    .foregroundColor(.secondary)
+                                Image(systemName: showSteps ? "chevron.down" : "chevron.right")
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
                             }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 7)
-                            .glassSurface(cornerRadius: 999)
+                        }
+                        .buttonStyle(.plain)
+                        if showSteps {
+                            ForEach(Array(steps.enumerated()), id: \.offset) { _, step in
+                                let parts = step.split(separator: "|", maxSplits: 1).map(String.init)
+                                HStack(spacing: 6) {
+                                    Image(systemName: Self.stepIcon(parts.first ?? ""))
+                                        .font(.caption)
+                                        .foregroundColor(.teal)
+                                    Text(parts.first ?? step)
+                                        .font(.footnote)
+                                    if parts.count > 1 {
+                                        Text("\(parts[1])s")
+                                            .font(.footnote)
+                                            .foregroundColor(.secondary)
+                                    }
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .glassSurface(cornerRadius: 999)
+                            }
                         }
                     }
                 }
