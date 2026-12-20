@@ -1635,10 +1635,10 @@ fun Modifier.glass(corner: Int = 20): Modifier = this
         RoundedCornerShape(corner.dp)
     )
 
-// ThinkingOrbs 式「正在思考」：灰度圆点 3D 小球 + 灰字流光，无气泡。
-// 算法源自 ThinkingOrbs（MIT，github.com/haplollc/ThinkingOrbs，
-// 其 globe 模式：经纬点阵球面 + 旋转倾斜投影 + 深度明暗 + z 排序），
-// 在此精简移植，参数与 iOS 一致。
+// ThinkingOrbs 原版 solving（rubik）状态「正在思考」：稀疏星点球，带扭转打乱再复原。
+// 算法与 20px 预设参数源自 Jakubantalik/thinking-orbs（MIT）：
+// speed 1.95、count 0.088（latRings 15→4、lonDensity 40→12）、size 1.9
+// （rBase 0.6→1.14、rDepth 1.7→3.23、rActive 0.3→0.57），参数与 iOS 一致。
 @Composable
 fun TypingDots(waitedText: String? = null) {
     val transition = rememberInfiniteTransition(label = "thinkingOrb")
@@ -1656,59 +1656,111 @@ fun TypingDots(waitedText: String? = null) {
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(7.dp)
         ) {
-            Canvas(Modifier.size(18.dp)) {
-                val tt = t.toDouble()
+            Canvas(Modifier.size(20.dp)) {
+                // t 每 12.566 秒走 2π，即 tt = 秒 × 0.5；原版时钟 = 秒 × 1.95
+                val tt = t.toDouble() * 3.9
                 val side = minOf(size.width, size.height).toDouble()
                 val cx = side / 2
                 val cy = side / 2
                 val radius = (side / 2) * 0.82
-                val spin = 0.5
-                val yaw = tt * spin
-                val tilt = 0.4 + 0.06 * kotlin.math.sin(tt * 0.35)
-                val scan = tt * (spin + (1.7 - spin) * 1.0)
+                val yaw = tt * 0.55
+                val tilt = 0.35 + 0.1 * kotlin.math.sin(tt * 0.9)
                 val rs = Math.pow(side / 300, 0.6)
                 val st = kotlin.math.sin(tilt)
                 val ct = kotlin.math.cos(tilt)
                 val sy = kotlin.math.sin(yaw)
                 val cyw = kotlin.math.cos(yaw)
+                fun hashD(a: Double, b: Double): Double {
+                    val h = kotlin.math.sin(a * 12.9898 + b * 78.233) * 43758.5453
+                    return h - Math.floor(h)
+                }
+                val moveCount = 14
+                val slotDur = 0.42
+                val cyc = 2 * moveCount * slotDur + 1.2
+                val tc = tt % cyc
+                val amount = DoubleArray(moveCount)
+                var active = -1
+                if (tc < 2 * moveCount * slotDur) {
+                    val slot = Math.floor(tc / slotDur).toInt()
+                    val p = (tc - slot * slotDur) / slotDur
+                    val cl = minOf(1.0, p / 0.7)
+                    val ep = 1 - Math.pow(1 - cl, 3.0)
+                    if (slot < moveCount) {
+                        for (i in 0 until slot) amount[i] = 1.0
+                        amount[slot] = ep
+                        active = slot
+                    } else {
+                        val u = 2 * moveCount - 1 - slot
+                        for (i in 0 until u) amount[i] = 1.0
+                        amount[u] = 1 - ep
+                        active = u
+                    }
+                }
+                data class Move(val axis: Int, val lo: Double, val hi: Double, val ang: Double)
+                val moves = (0 until moveCount).map { i ->
+                    val axis = minOf(2, Math.floor(hashD(i.toDouble(), 2.3) * 3).toInt())
+                    val lo = -1.0 + 0.5 * minOf(3, Math.floor(hashD(i.toDouble(), 5.9) * 4).toInt())
+                    val dir = if (hashD(i.toDouble(), 7.7) < 0.5) 1.0 else -1.0
+                    Move(axis, lo, lo + 0.5, dir * Math.PI / 2)
+                }
                 data class Dot(val x: Double, val y: Double, val z: Double, val r: Double, val white: Double)
                 val dots = mutableListOf<Dot>()
-                val latRings = 9.0
-                val lonDensity = 18.0
+                val latRings = 4.0
+                val lonDensity = 12.0
                 for (li in 0..latRings.toInt()) {
                     val lat = -Math.PI / 2 + (li / latRings) * Math.PI
                     val cosLat = kotlin.math.cos(lat)
                     val sinLat = kotlin.math.sin(lat)
-                    val lonCount = maxOf(1, Math.floor(Math.abs(cosLat) * lonDensity + 0.5).toInt())
+                    val lonCount = maxOf(1, Math.round(Math.abs(cosLat) * lonDensity).toInt())
                     for (lj in 0 until lonCount) {
                         val lon = (lj.toDouble() / lonCount) * 2 * Math.PI
-                        val x = cosLat * kotlin.math.cos(lon)
-                        val y = sinLat
-                        val z = cosLat * kotlin.math.sin(lon)
+                        var x = cosLat * kotlin.math.cos(lon)
+                        var y = sinLat
+                        var z = cosLat * kotlin.math.sin(lon)
+                        var inActive = false
+                        for (i in moves.indices) {
+                            if (amount[i] <= 0) continue
+                            val mv = moves[i]
+                            val coord = if (mv.axis == 0) x else if (mv.axis == 1) y else z
+                            if (coord < mv.lo || coord >= mv.hi) continue
+                            if (i == active) inActive = true
+                            val a = mv.ang * amount[i]
+                            val ca = kotlin.math.cos(a)
+                            val sa = kotlin.math.sin(a)
+                            if (mv.axis == 0) {
+                                val y2 = y * ca - z * sa
+                                z = y * sa + z * ca
+                                y = y2
+                            } else if (mv.axis == 1) {
+                                val x2 = x * ca + z * sa
+                                z = -x * sa + z * ca
+                                x = x2
+                            } else {
+                                val x2 = x * ca - y * sa
+                                y = x * sa + y * ca
+                                x = x2
+                            }
+                        }
                         val x1 = x * cyw + z * sy
                         val z1 = -x * sy + z * cyw
                         val y1 = y * ct - z1 * st
                         val z2 = y * st + z1 * ct
                         val depth = (z2 + 1) / 2
-                        val d = Math.atan2(
-                            kotlin.math.sin(lon + tt * spin - scan),
-                            kotlin.math.cos(lon + tt * spin - scan)
-                        )
-                        val boost = Math.exp(-(d * d) / 0.18) * maxOf(0.0, z2)
                         dots.add(
                             Dot(
                                 x = cx + x1 * radius,
                                 y = cy - y1 * radius,
                                 z = z2,
-                                r = maxOf(0.25, (0.5 + 1.1 * depth + 0.7 * boost) * rs),
-                                white = 0.78 - 0.38 * depth
+                                r = maxOf(0.3, (1.14 + 3.23 * depth + if (inActive) 0.57 else 0.0) * rs),
+                                white = 0.62 - 0.54 * depth - if (inActive) 0.14 else 0.0
                             )
                         )
                     }
                 }
                 dots.sortBy { it.z }
                 for (dot in dots) {
-                    val v = if (AppDarkMode) 1 - dot.white else dot.white
+                    val w = minOf(1.0, maxOf(0.0, dot.white))
+                    val v = if (AppDarkMode) 1 - w else w
                     drawCircle(
                         color = Color(v.toFloat(), v.toFloat(), v.toFloat()),
                         radius = dot.r.toFloat(),
@@ -1719,7 +1771,7 @@ fun TypingDots(waitedText: String? = null) {
             val phase = (kotlin.math.sin(t.toDouble() * 2.2) + 1) / 2
             Text(
                 "正在思考",
-                fontSize = 15.sp,
+                fontSize = 14.sp,
                 fontWeight = FontWeight.Medium,
                 style = TextStyle(
                     brush = Brush.horizontalGradient(
@@ -6550,7 +6602,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 }) { Text("⇪  分享", color = Color(0xFF007AFF)) }
                 Row(Modifier.fillMaxWidth()) {
                     Text("版本", modifier = Modifier.weight(1f))
-                    Text("1.8.14", color = Color.Gray)
+                    Text("1.8.15", color = Color.Gray)
                 }
             }
             Spacer(Modifier.height(24.dp))

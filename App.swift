@@ -4219,10 +4219,10 @@ struct CenteredEmptyState: ViewModifier {
     }
 }
 
-/// ThinkingOrbs 式「正在思考」：灰度圆点 3D 小球 + 灰字流光，无气泡。
-/// 算法源自 ThinkingOrbs（MIT，github.com/haplollc/ThinkingOrbs，
-/// 其 globe 模式：经纬点阵球面 + 旋转倾斜投影 + 深度明暗 + z 排序），
-/// 在此精简改写，参数与安卓一致。
+/// ThinkingOrbs 原版 solving（rubik）状态「正在思考」：稀疏星点球，带扭转打乱再复原。
+/// 算法与 20px 预设参数源自 Jakubantalik/thinking-orbs（MIT）：
+/// speed 1.95、count 0.088（latRings 15→4、lonDensity 40→12）、size 1.9
+/// （rBase 0.6→1.14、rDepth 1.7→3.23、rActive 0.3→0.57），参数与安卓一致。
 struct TypingDots: View {
     var waitedText: String? = nil
     @Environment(\.colorScheme) private var colorScheme
@@ -4231,15 +4231,15 @@ struct TypingDots: View {
             HStack(spacing: 7) {
                 TimelineView(.animation) { context in
                     Canvas { ctx, size in
-                        drawOrb(ctx: ctx, size: size, t: context.date.timeIntervalSinceReferenceDate)
+                        drawOrb(ctx: ctx, size: size, t: context.date.timeIntervalSinceReferenceDate * 1.95)
                     }
                 }
-                .frame(width: 18, height: 18)
+                .frame(width: 20, height: 20)
                 TimelineView(.animation) { context in
                     let t = context.date.timeIntervalSinceReferenceDate
                     let phase = (sin(t * 2.2) + 1) / 2
                     Text("正在思考")
-                        .font(.system(size: 15, weight: .medium))
+                        .font(.system(size: 14, weight: .medium))
                         .foregroundStyle(LinearGradient(
                             colors: [
                                 Color.gray.opacity(0.45 + 0.35 * phase),
@@ -4256,52 +4256,109 @@ struct TypingDots: View {
         }
     }
 
+    private func hashD(_ a: Double, _ b: Double) -> Double {
+        let h = sin(a * 12.9898 + b * 78.233) * 43758.5453
+        return h - floor(h)
+    }
+
     private func drawOrb(ctx: GraphicsContext, size: CGSize, t: Double) {
         let side = Double(min(size.width, size.height))
         let cx = side / 2
         let cy = side / 2
         let radius = (side / 2) * 0.82
-        let spin = 0.5
-        let yaw = t * spin
-        let tilt = 0.4 + 0.06 * sin(t * 0.35)
-        let scan = t * (spin + (1.7 - spin) * 1.0)
+        let yaw = t * 0.55
+        let tilt = 0.35 + 0.1 * sin(t * 0.9)
         let rs = pow(side / 300, 0.6)
         let st = sin(tilt)
         let ct = cos(tilt)
         let sy = sin(yaw)
         let cyw = cos(yaw)
+        // rubik moves: 14 bands, scramble then palindrome solve, rest 1.2
+        let moveCount = 14
+        let slotDur = 0.42
+        let cyc = 2 * Double(moveCount) * slotDur + 1.2
+        let tc = t.truncatingRemainder(dividingBy: cyc)
+        var amount = [Double](repeating: 0, count: moveCount)
+        var active = -1
+        if tc < 2 * Double(moveCount) * slotDur {
+            let slot = Int(floor(tc / slotDur))
+            let p = (tc - Double(slot) * slotDur) / slotDur
+            let cl = min(1, p / 0.7)
+            let ep = 1 - pow(1 - cl, 3)
+            if slot < moveCount {
+                for i in 0..<slot { amount[i] = 1 }
+                amount[slot] = ep
+                active = slot
+            } else {
+                let u = 2 * moveCount - 1 - slot
+                for i in 0..<u { amount[i] = 1 }
+                amount[u] = 1 - ep
+                active = u
+            }
+        }
+        struct Move { let axis: Int; let lo: Double; let hi: Double; let ang: Double }
+        var moves: [Move] = []
+        for i in 0..<moveCount {
+            let axis = min(2, Int(floor(hashD(Double(i), 2.3) * 3)))
+            let lo = -1.0 + 0.5 * Double(min(3, Int(floor(hashD(Double(i), 5.9) * 4))))
+            let dir = hashD(Double(i), 7.7) < 0.5 ? 1.0 : -1.0
+            moves.append(Move(axis: axis, lo: lo, hi: lo + 0.5, ang: dir * Double.pi / 2))
+        }
         struct Dot { let x: Double; let y: Double; let z: Double; let r: Double; let white: Double }
         var dots: [Dot] = []
-        let latRings = 9.0
-        let lonDensity = 18.0
+        let latRings = 4.0
+        let lonDensity = 12.0
         for li in 0...Int(latRings) {
             let lat = -Double.pi / 2 + (Double(li) / latRings) * Double.pi
             let cosLat = cos(lat)
             let sinLat = sin(lat)
-            let lonCount = max(1, Int((abs(cosLat) * lonDensity + 0.5).rounded(.down)))
+            let lonCount = max(1, Int((abs(cosLat) * lonDensity).rounded()))
             for lj in 0..<lonCount {
                 let lon = (Double(lj) / Double(lonCount)) * 2 * Double.pi
-                let x = cosLat * cos(lon)
-                let y = sinLat
-                let z = cosLat * sin(lon)
+                var x = cosLat * cos(lon)
+                var y = sinLat
+                var z = cosLat * sin(lon)
+                var inActive = false
+                for i in 0..<moves.count {
+                    if amount[i] <= 0 { continue }
+                    let mv = moves[i]
+                    let coord = mv.axis == 0 ? x : (mv.axis == 1 ? y : z)
+                    if coord < mv.lo || coord >= mv.hi { continue }
+                    if i == active { inActive = true }
+                    let a = mv.ang * amount[i]
+                    let ca = cos(a)
+                    let sa = sin(a)
+                    if mv.axis == 0 {
+                        let y2 = y * ca - z * sa
+                        z = y * sa + z * ca
+                        y = y2
+                    } else if mv.axis == 1 {
+                        let x2 = x * ca + z * sa
+                        z = -x * sa + z * ca
+                        x = x2
+                    } else {
+                        let x2 = x * ca - y * sa
+                        y = x * sa + y * ca
+                        x = x2
+                    }
+                }
                 let x1 = x * cyw + z * sy
                 let z1 = -x * sy + z * cyw
                 let y1 = y * ct - z1 * st
                 let z2 = y * st + z1 * ct
                 let depth = (z2 + 1) / 2
-                let d = atan2(sin(lon + t * spin - scan), cos(lon + t * spin - scan))
-                let boost = exp(-(d * d) / 0.18) * max(0, z2)
                 dots.append(Dot(
                     x: cx + x1 * radius,
                     y: cy - y1 * radius,
                     z: z2,
-                    r: max(0.25, (0.5 + 1.1 * depth + 0.7 * boost) * rs),
-                    white: 0.78 - 0.38 * depth))
+                    r: max(0.3, (1.14 + 3.23 * depth + (inActive ? 0.57 : 0)) * rs),
+                    white: 0.62 - 0.54 * depth - (inActive ? 0.14 : 0)))
             }
         }
         dots.sort { $0.z < $1.z }
         for dot in dots {
-            let v = colorScheme == .dark ? 1 - dot.white : dot.white
+            let w = min(1, max(0, dot.white))
+            let v = colorScheme == .dark ? 1 - w : w
             let rect = CGRect(x: dot.x - dot.r, y: dot.y - dot.r, width: dot.r * 2, height: dot.r * 2)
             ctx.fill(Path(ellipseIn: rect), with: .color(Color(white: v)))
         }
