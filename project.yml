@@ -31,8 +31,8 @@ targets:
       path: Sources/Info.plist
       properties:
         CFBundleDisplayName: 极简AI
-        CFBundleShortVersionString: "1.8.15"
-        CFBundleVersion: "99"
+        CFBundleShortVersionString: "1.8.16"
+        CFBundleVersion: "100"
         UILaunchScreen: {}
         UIBackgroundModes:
           - audio

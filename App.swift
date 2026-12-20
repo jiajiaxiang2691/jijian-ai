@@ -733,6 +733,31 @@ struct APIClient {
         UserDefaults.standard.set(index, forKey: lastGoodDefaultsKey)
     }
 
+    /// 这家是不是只支持 Responses 接口（学到一次就记住，下次直接走 /responses，不再先撞一次墙）
+    private var responsesOnlyDefaultsKey: String { "responsesOnly-" + Self.normalize(baseURL) }
+    var learnedResponsesOnly: Bool {
+        UserDefaults.standard.bool(forKey: responsesOnlyDefaultsKey)
+    }
+    func markResponsesOnly() {
+        UserDefaults.standard.set(true, forKey: responsesOnlyDefaultsKey)
+    }
+
+    /// 普通聊天接口被拒、且拒绝理由明确指向 Responses 接口：切过去重试。
+    /// 普通 404（地址/模型写错）不算，必须有明确文案，免得误切。
+    static func isResponsesOnlyError(_ error: Error) -> Bool {
+        guard let e = error as? APIError else { return false }
+        if let st = e.status, ![400, 404, 405, 422].contains(st) { return false }
+        let low = e.message.lowercased()
+        let phrases = ["only supports the responses", "only supported in the responses",
+                       "only supported via the responses", "only accessible via the /responses",
+                       "not accessible via the /chat/completions",
+                       "not supported via the /chat/completions",
+                       "wire_api", "只支持 responses", "只支持responses",
+                       "不支持 chat completions", "不支持chat completions"]
+        if phrases.contains(where: { low.contains($0) }) { return true }
+        return low.contains("unsupported_endpoint") && low.contains("responses")
+    }
+
     /// 这种错误换一把 sk 可能就好了：钥匙不对/没权限/余额不足/限流/服务器忙
     static func isRetryableWithAnotherKey(_ error: Error) -> Bool {
         guard let e = error as? APIError else { return false }
@@ -759,7 +784,7 @@ struct APIClient {
     static func normalize(_ raw: String) -> String {
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         while s.hasSuffix("/") { s.removeLast() }
-        for suffix in ["/chat/completions", "/models"] where s.hasSuffix(suffix) {
+        for suffix in ["/chat/completions", "/responses", "/models"] where s.hasSuffix(suffix) {
             s.removeLast(suffix.count)
         }
         while s.hasSuffix("/") { s.removeLast() }
@@ -777,6 +802,8 @@ struct APIClient {
         let useKey = key ?? orderedKeys.first?.key ?? ""
         r.setValue("Bearer \(useKey)", forHTTPHeaderField: "Authorization")
         r.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        // 有些中转套了 Cloudflare，默认 UA 会被当机器人拦（403 error code: 1010），报个正常名字
+        r.setValue("JiJianAI (iPhone; iOS)", forHTTPHeaderField: "User-Agent")
         for (k, v) in parsedHeaders { r.setValue(v, forHTTPHeaderField: k) }
         r.timeoutInterval = 120
         return r
@@ -784,7 +811,13 @@ struct APIClient {
 
     static func errorText(_ data: Data) -> String {
         if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            if let e = obj["error"] as? [String: Any], let m = e["message"] as? String { return m }
+            if let e = obj["error"] as? [String: Any], let m = e["message"] as? String {
+                // 带上错误码（如 unsupported_endpoint），自动识别接口类型时要用
+                if let code = e["code"] as? String, !code.isEmpty, !m.contains(code) {
+                    return m + " (" + code + ")"
+                }
+                return m
+            }
             if let m = obj["message"] as? String { return m }
             if let e = obj["error"] as? String { return e }
             if let m = obj["msg"] as? String { return m }
@@ -815,7 +848,355 @@ struct APIClient {
         throw lastError ?? APIError(message: "模型列表没拿到")
     }
 
+    /// 流式聊天入口：普通中转走 /chat/completions；只支持 Responses 接口的中转
+    /// （如 jarvisai.to）第一次被拒后自动切 /responses 并记住，以后直达，不用用户选。
     func stream(model: String, messages: [[String: Any]], temperature: Double?, reasoningEffort: String = "auto", tools: [[String: Any]]? = nil) -> AsyncThrowingStream<StreamEvent, Error> {
+        if learnedResponsesOnly {
+            return streamResponses(model: model, messages: messages, temperature: temperature,
+                                   reasoningEffort: reasoningEffort, tools: tools)
+        }
+        let client = self
+        return AsyncThrowingStream { continuation in
+            let task = Task {
+                var yielded = false
+                do {
+                    for try await ev in client.streamChat(model: model, messages: messages,
+                                                          temperature: temperature,
+                                                          reasoningEffort: reasoningEffort, tools: tools) {
+                        switch ev {
+                        case .content(_), .reasoning(_), .toolCalls(_): yielded = true
+                        case .usage(_, _), .finish(_): break
+                        }
+                        continuation.yield(ev)
+                    }
+                    continuation.finish()
+                } catch {
+                    if !yielded, Self.isResponsesOnlyError(error) {
+                        client.markResponsesOnly()
+                        do {
+                            for try await ev in client.streamResponses(model: model, messages: messages,
+                                                                        temperature: temperature,
+                                                                        reasoningEffort: reasoningEffort, tools: tools) {
+                                continuation.yield(ev)
+                            }
+                            continuation.finish()
+                        } catch {
+                            continuation.finish(throwing: error)
+                        }
+                    } else {
+                        continuation.finish(throwing: error)
+                    }
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    /// 把普通聊天格式的消息翻成 Responses 接口的 input：系统提示进 instructions，
+    /// 图片换 input_image，工具调用/结果换 function_call / function_call_output。
+    static func responsesInput(_ messages: [[String: Any]], stripImages: Bool) -> (instructions: String, input: [[String: Any]]) {
+        func textOf(_ content: Any?) -> String? {
+            if let s = content as? String { return s }
+            if let arr = content as? [[String: Any]] {
+                let parts = arr.compactMap { $0["text"] as? String }
+                return parts.isEmpty ? nil : parts.joined(separator: "\n")
+            }
+            return nil
+        }
+        var instructions: [String] = []
+        var input: [[String: Any]] = []
+        for m in messages {
+            let role = (m["role"] as? String) ?? "user"
+            switch role {
+            case "system", "developer":
+                if let t = textOf(m["content"]), !t.isEmpty { instructions.append(t) }
+            case "tool":
+                input.append(["type": "function_call_output",
+                              "call_id": (m["tool_call_id"] as? String) ?? "",
+                              "output": textOf(m["content"]) ?? ""])
+            case "assistant":
+                if let t = textOf(m["content"]), !t.isEmpty {
+                    input.append(["role": "assistant",
+                                  "content": [["type": "output_text", "text": t]]])
+                }
+                if let tcs = m["tool_calls"] as? [[String: Any]] {
+                    for tc in tcs {
+                        let fn = (tc["function"] as? [String: Any]) ?? [:]
+                        input.append(["type": "function_call",
+                                      "call_id": (tc["id"] as? String) ?? "",
+                                      "name": (fn["name"] as? String) ?? "",
+                                      "arguments": (fn["arguments"] as? String) ?? "{}"])
+                    }
+                }
+            default:
+                var parts: [[String: Any]] = []
+                if let s = m["content"] as? String {
+                    if !s.isEmpty { parts.append(["type": "input_text", "text": s]) }
+                } else if let arr = m["content"] as? [[String: Any]] {
+                    for p in arr {
+                        switch p["type"] as? String {
+                        case "text", "input_text":
+                            if let t = p["text"] as? String, !t.isEmpty {
+                                parts.append(["type": "input_text", "text": t])
+                            }
+                        case "image_url", "input_image":
+                            if stripImages {
+                                parts.append(["type": "input_text",
+                                              "text": "（这里原本有一张图片，这家接口暂时不让发图片，已省略）"])
+                            } else if let url = (p["image_url"] as? [String: Any])?["url"] as? String {
+                                parts.append(["type": "input_image", "image_url": url])
+                            } else if let url = p["image_url"] as? String {
+                                parts.append(["type": "input_image", "image_url": url])
+                            }
+                        default:
+                            break
+                        }
+                    }
+                }
+                if !parts.isEmpty {
+                    input.append(["role": "user", "content": parts])
+                }
+            }
+        }
+        return (instructions.joined(separator: "\n\n"), input)
+    }
+
+    /// 工具定义翻成 Responses 格式（拍平 function 层；strict 关掉，
+    /// 免得可选参数被严格模式拒掉）
+    static func responsesTools(_ tools: [[String: Any]]) -> [[String: Any]] {
+        tools.compactMap { t in
+            guard let fn = t["function"] as? [String: Any],
+                  let name = fn["name"] as? String else { return nil }
+            var out: [String: Any] = ["type": "function", "name": name, "strict": false]
+            if let d = fn["description"] { out["description"] = d }
+            if let p = fn["parameters"] { out["parameters"] = p }
+            return out
+        }
+    }
+
+    static func messagesHaveImages(_ messages: [[String: Any]]) -> Bool {
+        for m in messages {
+            if let arr = m["content"] as? [[String: Any]] {
+                for p in arr {
+                    let t = (p["type"] as? String) ?? ""
+                    if t == "image_url" || t == "input_image" { return true }
+                }
+            }
+        }
+        return false
+    }
+
+    /// Responses 接口（/responses）流式聊天。有些中转只认这种接口且必须流式。
+    func streamResponses(model: String, messages: [[String: Any]], temperature: Double?, reasoningEffort: String = "auto", tools: [[String: Any]]? = nil) -> AsyncThrowingStream<StreamEvent, Error> {
+        let client = self
+        return AsyncThrowingStream { continuation in
+            let task = Task {
+                var yielded = false
+                var lastError: Error?
+                var stripImages = false
+                var shouldStop = false
+                for (keyIndex, key) in client.orderedKeys {
+                    if shouldStop { break }
+                    var attempt = 0
+                    while attempt < 2 {
+                        attempt += 1
+                        do {
+                            let (instructions, input) = Self.responsesInput(messages, stripImages: stripImages)
+                            var body: [String: Any] = ["model": model, "input": input,
+                                                       "stream": true, "store": false]
+                            if !instructions.isEmpty { body["instructions"] = instructions }
+                            if let t = temperature { body["temperature"] = t }
+                            if let tools, !tools.isEmpty {
+                                body["tools"] = Self.responsesTools(tools)
+                                body["tool_choice"] = "auto"
+                                body["parallel_tool_calls"] = true
+                            }
+                            switch reasoningEffort {
+                            case "none":
+                                body["reasoning"] = ["effort": "none"]
+                            case "low", "medium", "high":
+                                body["reasoning"] = ["effort": reasoningEffort, "summary": "auto"]
+                            case "max":
+                                body["reasoning"] = ["effort": "high", "summary": "auto"]
+                            default:
+                                break
+                            }
+                            var r = try client.makeRequest("/responses", method: "POST", key: key)
+                            r.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+                            r.httpBody = try JSONSerialization.data(withJSONObject: body)
+
+                            let (bytes, resp) = try await URLSession.shared.bytes(for: r)
+                            if let h = resp as? HTTPURLResponse, !(200..<300).contains(h.statusCode) {
+                                var data = Data()
+                                for try await b in bytes {
+                                    data.append(b)
+                                    if data.count > 20000 { break }
+                                }
+                                throw APIError(message: APIClient.errorText(data), status: h.statusCode)
+                            }
+
+                            var gotAny = false
+                            var yieldedContent = false
+                            var raw = ""
+                            var toolAcc: [String: ToolCall] = [:]
+                            var toolOrder: [String] = []
+                            func upsertTool(itemID: String, callID: String, name: String, arguments: String?) {
+                                if toolAcc[itemID] == nil {
+                                    toolAcc[itemID] = ToolCall(id: "", name: "", arguments: "")
+                                    toolOrder.append(itemID)
+                                }
+                                if !callID.isEmpty { toolAcc[itemID]?.id = callID }
+                                if !name.isEmpty { toolAcc[itemID]?.name = name }
+                                if let arguments { toolAcc[itemID]?.arguments = arguments }
+                            }
+                            for try await line in bytes.lines {
+                                try Task.checkCancellation()
+                                let t = line.trimmingCharacters(in: .whitespaces)
+                                guard t.hasPrefix("data:") else {
+                                    if !t.isEmpty && raw.count < 200000 { raw += t + "\n" }
+                                    continue
+                                }
+                                let payload = String(t.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+                                if payload == "[DONE]" { break }
+                                guard let d = payload.data(using: .utf8),
+                                      let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { continue }
+                                switch (obj["type"] as? String) ?? "" {
+                                case "response.output_text.delta":
+                                    if let s = obj["delta"] as? String, !s.isEmpty {
+                                        gotAny = true; yielded = true; yieldedContent = true
+                                        continuation.yield(.content(s))
+                                    }
+                                case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
+                                    if let s = obj["delta"] as? String, !s.isEmpty {
+                                        gotAny = true; yielded = true
+                                        continuation.yield(.reasoning(s))
+                                    }
+                                case "response.output_item.added", "response.output_item.done":
+                                    guard let item = obj["item"] as? [String: Any] else { break }
+                                    if (item["type"] as? String) == "function_call" {
+                                        let itemID = (item["id"] as? String) ?? (item["call_id"] as? String) ?? UUID().uuidString
+                                        upsertTool(itemID: itemID,
+                                                   callID: (item["call_id"] as? String) ?? "",
+                                                   name: (item["name"] as? String) ?? "",
+                                                   arguments: item["arguments"] as? String)
+                                        gotAny = true; yielded = true
+                                    } else if (item["type"] as? String) == "message", !yieldedContent,
+                                              let parts = item["content"] as? [[String: Any]] {
+                                        // 个别中转只给最终整段、不发 delta
+                                        let text = parts.compactMap { p -> String? in
+                                            ((p["type"] as? String) == "output_text") ? (p["text"] as? String) : nil
+                                        }.joined()
+                                        if !text.isEmpty {
+                                            gotAny = true; yielded = true; yieldedContent = true
+                                            continuation.yield(.content(text))
+                                        }
+                                    }
+                                case "response.function_call_arguments.delta":
+                                    if let itemID = obj["item_id"] as? String,
+                                       let s = obj["delta"] as? String {
+                                        if toolAcc[itemID] == nil {
+                                            upsertTool(itemID: itemID, callID: "", name: "", arguments: "")
+                                        }
+                                        toolAcc[itemID]?.arguments += s
+                                        gotAny = true; yielded = true
+                                    }
+                                case "response.function_call_arguments.done":
+                                    if let itemID = obj["item_id"] as? String,
+                                       let s = obj["arguments"] as? String {
+                                        upsertTool(itemID: itemID, callID: "", name: "", arguments: s)
+                                    }
+                                case "response.completed", "response.incomplete":
+                                    if let respObj = obj["response"] as? [String: Any] {
+                                        if let u = respObj["usage"] as? [String: Any] {
+                                            let pt = (u["input_tokens"] as? Int) ?? 0
+                                            let ct = (u["output_tokens"] as? Int) ?? 0
+                                            if pt > 0 || ct > 0 {
+                                                continuation.yield(.usage(prompt: pt, completion: ct))
+                                            }
+                                        }
+                                        if (obj["type"] as? String) == "response.incomplete" {
+                                            let reason = ((respObj["incomplete_details"] as? [String: Any])?["reason"] as? String) ?? "length"
+                                            continuation.yield(.finish(reason))
+                                        } else {
+                                            continuation.yield(.finish(toolAcc.isEmpty ? "stop" : "tool_calls"))
+                                        }
+                                    }
+                                case "response.failed", "error":
+                                    throw APIError(message: APIClient.errorText(d))
+                                default:
+                                    break
+                                }
+                            }
+
+                            // 个别中转不流式、直接返回整段 JSON
+                            if !gotAny {
+                                let d = Data(raw.utf8)
+                                if let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+                                   let output = obj["output"] as? [[String: Any]] {
+                                    for item in output {
+                                        if (item["type"] as? String) == "message",
+                                           let parts = item["content"] as? [[String: Any]] {
+                                            let text = parts.compactMap { p -> String? in
+                                                ((p["type"] as? String) == "output_text") ? (p["text"] as? String) : nil
+                                            }.joined()
+                                            if !text.isEmpty {
+                                                yielded = true
+                                                continuation.yield(.content(text))
+                                            }
+                                        } else if (item["type"] as? String) == "function_call" {
+                                            let itemID = (item["id"] as? String) ?? (item["call_id"] as? String) ?? UUID().uuidString
+                                            upsertTool(itemID: itemID,
+                                                       callID: (item["call_id"] as? String) ?? "",
+                                                       name: (item["name"] as? String) ?? "",
+                                                       arguments: item["arguments"] as? String)
+                                            yielded = true
+                                        }
+                                    }
+                                    if let u = obj["usage"] as? [String: Any] {
+                                        continuation.yield(.usage(prompt: (u["input_tokens"] as? Int) ?? 0,
+                                                                  completion: (u["output_tokens"] as? Int) ?? 0))
+                                    }
+                                } else if !raw.isEmpty {
+                                    throw APIError(message: APIClient.errorText(d))
+                                } else {
+                                    throw APIError(message: "接口没有返回任何内容，检查一下模型名对不对")
+                                }
+                            }
+                            if !toolAcc.isEmpty {
+                                let calls = toolOrder.compactMap { toolAcc[$0] }.filter { !$0.name.isEmpty }
+                                if !calls.isEmpty { continuation.yield(.toolCalls(calls)) }
+                            }
+                            client.markGoodKey(keyIndex)
+                            continuation.finish()
+                            return
+                        } catch {
+                            lastError = error
+                            let cancelled = error is CancellationError
+                                || (error as? URLError)?.code == .cancelled || Task.isCancelled
+                            // 这家暂时不让发图片：去掉图片重试一次，
+                            // 免得对话里带一张旧图就整段聊不了
+                            if !cancelled, !yielded, !stripImages,
+                               Self.messagesHaveImages(messages),
+                               let e = error as? APIError,
+                               e.message.contains("图片") || e.message.lowercased().contains("image") {
+                                stripImages = true
+                                continue
+                            }
+                            if cancelled || yielded || !APIClient.isRetryableWithAnotherKey(error) {
+                                shouldStop = true
+                            }
+                            break
+                        }
+                    }
+                }
+                continuation.finish(throwing: lastError ?? APIError(message: "接口没有返回任何内容"))
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    /// 普通聊天接口（/chat/completions）流式
+    func streamChat(model: String, messages: [[String: Any]], temperature: Double?, reasoningEffort: String = "auto", tools: [[String: Any]]? = nil) -> AsyncThrowingStream<StreamEvent, Error> {
         let client = self
         return AsyncThrowingStream { continuation in
             let task = Task {
@@ -1100,6 +1481,15 @@ extension APIClient {
         return VideoJob(id: id, status: status, progress: progress, url: url)
     }
 
+    /// 只支持 Responses 接口的中转：用流式接口把回复文字收齐（生图/生视频走聊天通道时用）
+    func responsesText(model: String, messages: [[String: Any]]) async throws -> String {
+        var out = ""
+        for try await ev in streamResponses(model: model, messages: messages, temperature: nil) {
+            if case .content(let s) = ev { out += s }
+        }
+        return out
+    }
+
     func generateImage(model: String, prompt: String, size: String) async throws -> Data {
         var body: [String: Any] = ["model": model, "prompt": prompt, "n": 1]
         if !size.isEmpty { body["size"] = size }
@@ -1140,11 +1530,24 @@ extension APIClient {
     }
 
     func imageViaChat(model: String, prompt: String, size: String) async throws -> Data {
-        let obj = try await jsonRequest("/chat/completions", method: "POST",
-            body: ["model": model,
-                   "messages": [["role": "user",
-                                 "content": "请生成一张图片：\(prompt)\n规格：\(size)。请直接输出图片，不要只回复文字描述。"]]])
-        let text = Self.chatText(obj)
+        let ask = "请生成一张图片：\(prompt)\n规格：\(size)。请直接输出图片，不要只回复文字描述。"
+        let text: String
+        if learnedResponsesOnly {
+            text = try await responsesText(model: model,
+                                           messages: [["role": "user", "content": ask]])
+        } else {
+            do {
+                let obj = try await jsonRequest("/chat/completions", method: "POST",
+                    body: ["model": model,
+                           "messages": [["role": "user", "content": ask]]])
+                text = Self.chatText(obj)
+            } catch {
+                guard Self.isResponsesOnlyError(error) else { throw error }
+                markResponsesOnly()
+                text = try await responsesText(model: model,
+                                               messages: [["role": "user", "content": ask]])
+            }
+        }
         if let m = text.range(of: #"data:image/[^;]+;base64,([A-Za-z0-9+/=]+)"#, options: .regularExpression) {
             let b64 = String(text[m]).components(separatedBy: ",").last ?? ""
             if let data = Data(base64Encoded: b64), data.count > 1000 { return data }
@@ -1187,10 +1590,23 @@ extension APIClient {
             content.append(["type": "image_url",
                             "image_url": ["url": "data:image/jpeg;base64," + image.base64EncodedString()]])
         }
-        let obj = try await jsonRequest("/chat/completions", method: "POST",
-                                        body: ["model": model,
-                                               "messages": [["role": "user", "content": content]]])
-        let text = Self.chatText(obj)
+        let text: String
+        if learnedResponsesOnly {
+            text = try await responsesText(model: model,
+                                           messages: [["role": "user", "content": content]])
+        } else {
+            do {
+                let obj = try await jsonRequest("/chat/completions", method: "POST",
+                                                body: ["model": model,
+                                                       "messages": [["role": "user", "content": content]]])
+                text = Self.chatText(obj)
+            } catch {
+                guard Self.isResponsesOnlyError(error) else { throw error }
+                markResponsesOnly()
+                text = try await responsesText(model: model,
+                                               messages: [["role": "user", "content": content]])
+            }
+        }
         if let url = Self.firstVideoURL(in: text) {
             return VideoJob(id: "", status: "completed", progress: 100, url: url)
         }
@@ -4760,7 +5176,7 @@ struct HelpView: View {
                     Text("第一次使用")
                 }
                 Section {
-                    Text("可以存多套 sk。设置里点一套就切换，聊天页右上角也能切。点铅笔编辑名字、sk 和接口地址，左滑可以删。接口地址填中转站域名就行，App 会自动补全。")
+                    Text("可以存多套 sk。设置里点一套就切换，聊天页右上角也能切。点铅笔编辑名字、sk 和接口地址，左滑可以删。接口地址填中转站域名就行，App 会自动补全。只支持 Responses 接口的中转（比如给 Codex 用的那种）也能直接填，App 会自动识别切换，不用另外选。")
                 } header: {
                     Text("服务商")
                 }

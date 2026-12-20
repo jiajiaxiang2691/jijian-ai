@@ -419,7 +419,9 @@ else keys
 fun clientFor(p: Provider): APIClient = APIClient(
 p.baseURL,
 orderedKeys(p).joinToString("\n"),
-p.customHeaders
+p.customHeaders,
+prefs.getBoolean("responsesOnly-${p.id}", false),
+{ prefs.edit().putBoolean("responsesOnly-${p.id}", true).apply() }
 ) { good -> prefs.edit().putString("goodkey-${p.id}", good).apply()}
 
 // 助手预设
@@ -946,9 +948,31 @@ sealed class StreamEvent {
     data class ToolCalls(val calls: List<ToolCall>) : StreamEvent()
 }
 
-class APIClient(val baseURL: String, val apiKey: String, val customHeaders: String = "", val onKeySuccess: ((String) -> Unit)? = null) {
+class APIClient(val baseURL: String, val apiKey: String, val customHeaders: String = "",
+                val learnedResponsesOnlyInit: Boolean = false,
+                val onResponsesOnly: (() -> Unit)? = null,
+                val onKeySuccess: ((String) -> Unit)? = null) {
 
     companion object {
+        // 本次运行里学到的「只支持 Responses 接口」的地址，学到一次就记住
+        private val responsesOnlyBases = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+
+        // 普通聊天接口被拒、且拒绝理由明确指向 Responses 接口：切过去重试。
+        // 普通 404（地址/模型写错）不算，必须有明确文案，免得误切。
+        fun isResponsesOnly(e: Throwable): Boolean {
+            if (e !is APIError) return false
+            if (e.status != null && e.status !in listOf(400, 404, 405, 422)) return false
+            val low = e.msg.lowercase()
+            val phrases = listOf("only supports the responses", "only supported in the responses",
+                "only supported via the responses", "only accessible via the /responses",
+                "not accessible via the /chat/completions",
+                "not supported via the /chat/completions",
+                "wire_api", "只支持 responses", "只支持responses",
+                "不支持 chat completions", "不支持chat completions")
+            if (phrases.any { low.contains(it) }) return true
+            return low.contains("unsupported_endpoint") && low.contains("responses")
+        }
+
         // 多把 sk：一行一把，或逗号/分号分隔；旧数据只有一把时就是它自己
         fun parseKeys(raw: String): List<String> =
             raw.split('\n', ',', '，', ';', '；')
@@ -959,7 +983,7 @@ class APIClient(val baseURL: String, val apiKey: String, val customHeaders: Stri
         fun normalize(raw: String): String {
             var s = raw.trimmed()
             while (s.endsWith("/")) s = s.dropLast(1)
-            for (suffix in listOf("/chat/completions", "/models")) {
+            for (suffix in listOf("/chat/completions", "/responses", "/models")) {
                 if (s.endsWith(suffix)) s = s.dropLast(suffix.length)
             }
             while (s.endsWith("/")) s = s.dropLast(1)
@@ -977,7 +1001,14 @@ class APIClient(val baseURL: String, val apiKey: String, val customHeaders: Stri
             val text = String(data, Charsets.UTF_8)
             try {
                 val obj = JSONObject(text)
-                obj.optJSONObject("error")?.optString("message")?.takeIf { it.isNotEmpty() }?.let { return it }
+                obj.optJSONObject("error")?.let { e ->
+                    val m = e.optString("message")
+                    if (m.isNotEmpty()) {
+                        // 带上错误码（如 unsupported_endpoint），自动识别接口类型时要用
+                        val code = e.optString("code")
+                        return if (code.isNotEmpty() && !m.contains(code)) "$m ($code)" else m
+                    }
+                }
                 obj.optString("message").takeIf { it.isNotEmpty() }?.let { return it }
                 obj.optString("error").takeIf { it.isNotEmpty() }?.let { return it }
                 obj.optString("msg").takeIf { it.isNotEmpty() }?.let { return it }
@@ -992,6 +1023,12 @@ class APIClient(val baseURL: String, val apiKey: String, val customHeaders: Stri
     private val keys: List<String> = parseKeys(apiKey).ifEmpty { listOf("") }
     // 本次运行里成功过的钥匙排最前（生视频建任务和查进度要用同一把）
     @Volatile private var preferredKey: String? = null
+    val learnedResponsesOnly: Boolean
+        get() = learnedResponsesOnlyInit || responsesOnlyBases.contains(normalize(baseURL))
+    fun markResponsesOnly() {
+        responsesOnlyBases.add(normalize(baseURL))
+        onResponsesOnly?.invoke()
+    }
     private fun effectiveKeys(): List<String> {
         val pk = preferredKey
         return if (pk != null && keys.contains(pk)) listOf(pk) + keys.filter { it != pk } else keys
@@ -1022,6 +1059,8 @@ class APIClient(val baseURL: String, val apiKey: String, val customHeaders: Stri
         conn.requestMethod = method
         conn.setRequestProperty("Authorization", "Bearer ${key.trimmed()}")
         conn.setRequestProperty("Content-Type", "application/json")
+        // 有些中转套了 Cloudflare，默认 UA 会被当机器人拦（403 error code: 1010），报个正常名字
+        conn.setRequestProperty("User-Agent", "JiJianAI (Android)")
         // 自定义请求头：每行「名字: 值」，Authorization 和 Content-Type 不让覆盖，免得把轮换弄坏
         for (line in customHeaders.lines()) {
             val idx = line.indexOf(':')
@@ -1087,12 +1126,24 @@ class APIClient(val baseURL: String, val apiKey: String, val customHeaders: Stri
         var last: Exception? = null
         for ((i, key) in effectiveKeys().withIndex()) {
             var emitted = false
+            val emit: (StreamEvent) -> Unit = { ev ->
+                if (ev is StreamEvent.Content || ev is StreamEvent.Reasoning || ev is StreamEvent.ToolCalls) {
+                    emitted = true
+                }
+                onEvent(ev)
+            }
             try {
-                streamOnce(key, model, messages, reasoningEffort, tools) { ev ->
-                    if (ev is StreamEvent.Content || ev is StreamEvent.Reasoning || ev is StreamEvent.ToolCalls) {
-                        emitted = true
+                if (learnedResponsesOnly) {
+                    streamResponsesOnce(key, model, messages, reasoningEffort, tools, emit)
+                } else {
+                    try {
+                        streamOnce(key, model, messages, reasoningEffort, tools, emit)
+                    } catch (e: Exception) {
+                        // 只支持 Responses 接口的中转：自动切过去并记住，以后直达
+                        if (emitted || !isResponsesOnly(e)) throw e
+                        markResponsesOnly()
+                        streamResponsesOnce(key, model, messages, reasoningEffort, tools, emit)
                     }
-                    onEvent(ev)
                 }
                 markSuccess(key)
                 return
@@ -1104,6 +1155,340 @@ class APIClient(val baseURL: String, val apiKey: String, val customHeaders: Stri
             }
         }
         throw last ?: APIError("请求失败")
+    }
+
+
+    // 把普通聊天格式的消息翻成 Responses 接口的 input：系统提示进 instructions，
+    // 图片换 input_image，工具调用/结果换 function_call / function_call_output
+    private fun responsesInput(messages: JSONArray, stripImages: Boolean): Pair<String, JSONArray> {
+        fun textOf(content: Any?): String? = when (content) {
+            is String -> content
+            is JSONArray -> (0 until content.length()).mapNotNull {
+                content.optJSONObject(it)?.optString("text")?.takeIf { t -> t.isNotEmpty() }
+            }.joinToString("\n").takeIf { it.isNotEmpty() }
+            else -> null
+        }
+        val instructions = mutableListOf<String>()
+        val input = JSONArray()
+        for (i in 0 until messages.length()) {
+            val m = messages.optJSONObject(i) ?: continue
+            when (val role = m.optString("role", "user")) {
+                "system", "developer" ->
+                    textOf(m.opt("content"))?.takeIf { it.isNotEmpty() }?.let { instructions.add(it) }
+                "tool" -> input.put(JSONObject()
+                    .put("type", "function_call_output")
+                    .put("call_id", m.optString("tool_call_id"))
+                    .put("output", textOf(m.opt("content")) ?: ""))
+                "assistant" -> {
+                    textOf(m.opt("content"))?.takeIf { it.isNotEmpty() }?.let { t ->
+                        input.put(JSONObject().put("role", "assistant").put("content",
+                            JSONArray().put(JSONObject().put("type", "output_text").put("text", t))))
+                    }
+                    m.optJSONArray("tool_calls")?.let { tcs ->
+                        for (j in 0 until tcs.length()) {
+                            val tc = tcs.optJSONObject(j) ?: continue
+                            val fn = tc.optJSONObject("function")
+                            input.put(JSONObject()
+                                .put("type", "function_call")
+                                .put("call_id", tc.optString("id"))
+                                .put("name", fn?.optString("name") ?: "")
+                                .put("arguments", fn?.optString("arguments")?.ifEmpty { "{}" } ?: "{}"))
+                        }
+                    }
+                }
+                else -> {
+                    val parts = JSONArray()
+                    val content = m.opt("content")
+                    if (content is String) {
+                        if (content.isNotEmpty()) {
+                            parts.put(JSONObject().put("type", "input_text").put("text", content))
+                        }
+                    } else if (content is JSONArray) {
+                        for (j in 0 until content.length()) {
+                            val part = content.optJSONObject(j) ?: continue
+                            when (part.optString("type")) {
+                                "text", "input_text" -> part.optString("text")
+                                    .takeIf { it.isNotEmpty() }?.let { t ->
+                                        parts.put(JSONObject().put("type", "input_text").put("text", t))
+                                    }
+                                "image_url", "input_image" -> {
+                                    if (stripImages) {
+                                        parts.put(JSONObject().put("type", "input_text")
+                                            .put("text", "（这里原本有一张图片，这家接口暂时不让发图片，已省略）"))
+                                    } else {
+                                        val url = part.optJSONObject("image_url")?.optString("url")
+                                            ?.takeIf { it.isNotEmpty() } ?: part.optString("image_url")
+                                        if (url.isNotEmpty()) {
+                                            parts.put(JSONObject().put("type", "input_image")
+                                                .put("image_url", url))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (parts.length() > 0) {
+                        input.put(JSONObject().put("role", role).put("content", parts))
+                    }
+                }
+            }
+        }
+        return instructions.joinToString("\n\n") to input
+    }
+
+    // 工具定义翻成 Responses 格式（拍平 function 层；strict 关掉，免得可选参数被拒）
+    private fun responsesTools(tools: JSONArray): JSONArray {
+        val out = JSONArray()
+        for (i in 0 until tools.length()) {
+            val fn = tools.optJSONObject(i)?.optJSONObject("function") ?: continue
+            val name = fn.optString("name")
+            if (name.isEmpty()) continue
+            val t = JSONObject().put("type", "function").put("name", name).put("strict", false)
+            fn.opt("description")?.let { t.put("description", it) }
+            fn.opt("parameters")?.let { t.put("parameters", it) }
+            out.put(t)
+        }
+        return out
+    }
+
+    private fun messagesHaveImages(messages: JSONArray): Boolean {
+        for (i in 0 until messages.length()) {
+            val arr = messages.optJSONObject(i)?.optJSONArray("content") ?: continue
+            for (j in 0 until arr.length()) {
+                val t = arr.optJSONObject(j)?.optString("type") ?: ""
+                if (t == "image_url" || t == "input_image") return true
+            }
+        }
+        return false
+    }
+
+    // Responses 接口（/responses）流式聊天。有些中转只认这种接口且必须流式。
+    private suspend fun streamResponsesOnce(
+        key: String,
+        model: String,
+        messages: JSONArray,
+        reasoningEffort: String = "auto",
+        tools: JSONArray? = null,
+        onEvent: (StreamEvent) -> Unit
+    ) {
+        var stripImages = false
+        var attempt = 0
+        while (true) {
+            attempt += 1
+            var emitted = false
+            try {
+                withContext(Dispatchers.IO) {
+                    val (instructions, input) = responsesInput(messages, stripImages)
+                    val body = JSONObject()
+                        .put("model", model)
+                        .put("input", input)
+                        .put("stream", true)
+                        .put("store", false)
+                    if (instructions.isNotEmpty()) body.put("instructions", instructions)
+                    if (tools != null && tools.length() > 0) {
+                        body.put("tools", responsesTools(tools))
+                        body.put("tool_choice", "auto")
+                        body.put("parallel_tool_calls", true)
+                    }
+                    when (reasoningEffort) {
+                        "none" -> body.put("reasoning", JSONObject().put("effort", "none"))
+                        "low", "medium", "high" -> body.put("reasoning",
+                            JSONObject().put("effort", reasoningEffort).put("summary", "auto"))
+                        "max" -> body.put("reasoning",
+                            JSONObject().put("effort", "high").put("summary", "auto"))
+                    }
+                    val conn = open("/responses", "POST", key)
+                    conn.setRequestProperty("Accept", "text/event-stream")
+                    try {
+                        conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+                        if (conn.responseCode !in 200..299) {
+                            throw APIError(errorText(readAll(conn)), conn.responseCode)
+                        }
+                        var gotAny = false
+                        var yieldedContent = false
+                        val raw = StringBuilder()
+                        val toolAcc = linkedMapOf<String, ToolCall>()
+                        fun upsertTool(itemID: String, callID: String, name: String, arguments: String?) {
+                            val cur = toolAcc.getOrPut(itemID) { ToolCall("", "", "") }
+                            if (callID.isNotEmpty()) cur.id = callID
+                            if (name.isNotEmpty()) cur.name = name
+                            if (arguments != null) cur.arguments = arguments
+                        }
+                        BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { reader ->
+                            while (true) {
+                                val line = reader.readLine() ?: break
+                                val t = line.trim()
+                                if (!t.startsWith("data:")) {
+                                    if (t.isNotEmpty() && raw.length < 200_000) raw.append(t).append('\n')
+                                    continue
+                                }
+                                val payload = t.drop(5).trim()
+                                if (payload == "[DONE]") break
+                                val obj = try {
+                                    JSONObject(payload)
+                                } catch (e: Exception) {
+                                    continue
+                                }
+                                when (obj.optString("type")) {
+                                    "response.output_text.delta" -> {
+                                        val d = obj.optString("delta")
+                                        if (d.isNotEmpty()) {
+                                            gotAny = true; emitted = true; yieldedContent = true
+                                            onEvent(StreamEvent.Content(d))
+                                        }
+                                    }
+                                    "response.reasoning_summary_text.delta",
+                                    "response.reasoning_text.delta" -> {
+                                        val d = obj.optString("delta")
+                                        if (d.isNotEmpty()) {
+                                            gotAny = true; emitted = true
+                                            onEvent(StreamEvent.Reasoning(d))
+                                        }
+                                    }
+                                    "response.output_item.added", "response.output_item.done" -> {
+                                        val item = obj.optJSONObject("item")
+                                        if (item != null && item.optString("type") == "function_call") {
+                                            val itemID = item.optString("id")
+                                                .ifEmpty { item.optString("call_id") }
+                                                .ifEmpty { java.util.UUID.randomUUID().toString() }
+                                            upsertTool(itemID, item.optString("call_id"),
+                                                item.optString("name"),
+                                                if (item.has("arguments")) item.optString("arguments") else null)
+                                            gotAny = true; emitted = true
+                                        } else if (item != null && item.optString("type") == "message"
+                                            && !yieldedContent) {
+                                            // 个别中转只给最终整段、不发 delta
+                                            val parts = item.optJSONArray("content")
+                                            val text = StringBuilder()
+                                            if (parts != null) {
+                                                for (j in 0 until parts.length()) {
+                                                    val part = parts.optJSONObject(j) ?: continue
+                                                    if (part.optString("type") == "output_text") {
+                                                        text.append(part.optString("text"))
+                                                    }
+                                                }
+                                            }
+                                            if (text.isNotEmpty()) {
+                                                gotAny = true; emitted = true; yieldedContent = true
+                                                onEvent(StreamEvent.Content(text.toString()))
+                                            }
+                                        }
+                                    }
+                                    "response.function_call_arguments.delta" -> {
+                                        val itemID = obj.optString("item_id")
+                                        val d = obj.optString("delta")
+                                        if (itemID.isNotEmpty() && d.isNotEmpty()) {
+                                            val cur = toolAcc.getOrPut(itemID) { ToolCall("", "", "") }
+                                            cur.arguments += d
+                                            gotAny = true; emitted = true
+                                        }
+                                    }
+                                    "response.function_call_arguments.done" -> {
+                                        val itemID = obj.optString("item_id")
+                                        if (itemID.isNotEmpty() && obj.has("arguments")) {
+                                            upsertTool(itemID, "", "", obj.optString("arguments"))
+                                        }
+                                    }
+                                    "response.completed", "response.incomplete" -> {
+                                        val respObj = obj.optJSONObject("response")
+                                        respObj?.optJSONObject("usage")?.let { u ->
+                                            val pt = u.optInt("input_tokens", 0)
+                                            val ct = u.optInt("output_tokens", 0)
+                                            if (pt > 0 || ct > 0) onEvent(StreamEvent.Usage(pt, ct))
+                                        }
+                                        if (obj.optString("type") == "response.incomplete") {
+                                            val reason = respObj?.optJSONObject("incomplete_details")
+                                                ?.optString("reason")?.ifEmpty { "length" } ?: "length"
+                                            onEvent(StreamEvent.Finish(reason))
+                                        } else {
+                                            onEvent(StreamEvent.Finish(
+                                                if (toolAcc.isEmpty()) "stop" else "tool_calls"))
+                                        }
+                                    }
+                                    "response.failed", "error" ->
+                                        throw APIError(errorText(payload.toByteArray(Charsets.UTF_8)))
+                                }
+                            }
+                        }
+                        // 个别中转不流式、直接返回整段 JSON
+                        if (!gotAny) {
+                            val rawText = raw.toString()
+                            val obj = try {
+                                JSONObject(rawText)
+                            } catch (e: Exception) {
+                                null
+                            }
+                            val output = obj?.optJSONArray("output")
+                            if (obj != null && output != null) {
+                                for (j in 0 until output.length()) {
+                                    val item = output.optJSONObject(j) ?: continue
+                                    when (item.optString("type")) {
+                                        "message" -> {
+                                            val parts = item.optJSONArray("content")
+                                            val text = StringBuilder()
+                                            if (parts != null) {
+                                                for (k in 0 until parts.length()) {
+                                                    val part = parts.optJSONObject(k) ?: continue
+                                                    if (part.optString("type") == "output_text") {
+                                                        text.append(part.optString("text"))
+                                                    }
+                                                }
+                                            }
+                                            if (text.isNotEmpty()) {
+                                                emitted = true
+                                                onEvent(StreamEvent.Content(text.toString()))
+                                            }
+                                        }
+                                        "function_call" -> {
+                                            val itemID = item.optString("id")
+                                                .ifEmpty { item.optString("call_id") }
+                                                .ifEmpty { java.util.UUID.randomUUID().toString() }
+                                            upsertTool(itemID, item.optString("call_id"),
+                                                item.optString("name"),
+                                                if (item.has("arguments")) item.optString("arguments") else null)
+                                            emitted = true
+                                        }
+                                    }
+                                }
+                                obj.optJSONObject("usage")?.let { u ->
+                                    onEvent(StreamEvent.Usage(u.optInt("input_tokens", 0),
+                                        u.optInt("output_tokens", 0)))
+                                }
+                            } else if (rawText.isNotEmpty()) {
+                                throw APIError(errorText(rawText.toByteArray(Charsets.UTF_8)))
+                            } else {
+                                throw APIError("接口没有返回任何内容，检查一下模型名对不对")
+                            }
+                        }
+                        val calls = toolAcc.values.filter { it.name.isNotEmpty() }
+                        if (calls.isNotEmpty()) onEvent(StreamEvent.ToolCalls(calls))
+                    } finally {
+                        conn.disconnect()
+                    }
+                }
+                return
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // 这家暂时不让发图片：去掉图片重试一次，免得带图历史卡死整个对话
+                val msg = (e as? APIError)?.msg ?: ""
+                if (attempt < 2 && !emitted && !stripImages && messagesHaveImages(messages)
+                    && (msg.contains("图片") || msg.lowercase().contains("image"))) {
+                    stripImages = true
+                    continue
+                }
+                throw e
+            }
+        }
+    }
+
+    // 只支持 Responses 接口的中转：用流式接口把回复文字收齐（生图走聊天通道时用）
+    suspend fun responsesText(model: String, messages: JSONArray): String {
+        val out = StringBuilder()
+        stream(model, messages, "auto", null) { ev ->
+            if (ev is StreamEvent.Content) out.append(ev.s)
+        }
+        return out.toString()
     }
 
     private suspend fun streamOnce(
@@ -1356,9 +1741,15 @@ class APIClient(val baseURL: String, val apiKey: String, val customHeaders: Stri
                     .put("content", "请生成一张图片：$prompt\n规格：$size。请直接输出图片，不要只回复文字描述。")
             )
         )
-        val obj = jsonRequest("/chat/completions", "POST", body)
-        val text = obj.optJSONArray("choices")?.optJSONObject(0)
-            ?.optJSONObject("message")?.optString("content") ?: ""
+        val text = try {
+            val obj = jsonRequest("/chat/completions", "POST", body)
+            obj.optJSONArray("choices")?.optJSONObject(0)
+                ?.optJSONObject("message")?.optString("content") ?: ""
+        } catch (e: Exception) {
+            if (!isResponsesOnly(e)) throw e
+            markResponsesOnly()
+            responsesText(model, body.optJSONArray("messages") ?: JSONArray())
+        }
         val b64m = Regex("data:image/[^;]+;base64,([A-Za-z0-9+/=]+)").find(text)
         if (b64m != null) {
             val data = Base64.decode(b64m.groupValues[1], Base64.DEFAULT)
@@ -3897,7 +4288,7 @@ fun PresetChips(store: Store, onPick: (AssistantPreset) -> Unit) {
 
 val HELP_SECTIONS = listOf(
     "第一次使用" to "点右上角齿轮进设置 → 添加服务商，填名字、sk（API Key）、接口地址，保存。再选聊天模型：点「获取模型列表」从列表里选，或手填模型名。回到聊天页就能聊了。",
-    "服务商" to "可以存多套 sk。设置里点一套就切换，聊天页右上角也能切。点铅笔编辑名字、sk 和接口地址。接口地址填中转站域名就行，App 会自动补全。编辑页还能填自定义请求头，每行一个，格式「名字: 值」，个别中转需要特殊头时用。",
+    "服务商" to "可以存多套 sk。设置里点一套就切换，聊天页右上角也能切。点铅笔编辑名字、sk 和接口地址。接口地址填中转站域名就行，App 会自动补全。只支持 Responses 接口的中转（比如给 Codex 用的那种）也能直接填，App 会自动识别切换，不用另外选。编辑页还能填自定义请求头，每行一个，格式「名字: 值」，个别中转需要特殊头时用。",
     "聊天" to "回复是流式的，思考过程可以点开看。长按文字可以选中复制，自己发的也能选。长按 AI 的回复可以朗读、复制全文。退出聊天页面不会中断回复，回来就能看到。键盘开着时点一下聊天背景，键盘自动收起。",
     "发图片、视频、文件" to "点输入框左边的 + ：发照片让 AI 看图；发视频会截取画面给 AI 看，自己发的视频点开能播放；发文件可以读文本、PDF、Word、Excel、PPT 里的文字。想要文件直接打字说「给我一个 Excel」「生成一个 Word 文档」，App 会把内容打包成真文件发给你，点文件卡片就能分享保存。复杂任务它会自己一步步做：打开链接、下载文件、整理成 Excel 一气呵成，步骤不在聊天里刷屏，只给你结果（模型不支持工具时自动退回普通聊天；云电脑本地慢速模型会自动少带历史、链接先抓，只跑一轮，免得等太久）。",
     "打开链接" to "直接把链接发给 AI，App 会先打开网页把内容读给它，再回答你。需要提取码的下载页只能读到页面信息，下不了文件。",
@@ -6602,7 +6993,7 @@ fun SettingsScreen(store: Store, onDone: () -> Unit) {
                 }) { Text("⇪  分享", color = Color(0xFF007AFF)) }
                 Row(Modifier.fillMaxWidth()) {
                     Text("版本", modifier = Modifier.weight(1f))
-                    Text("1.8.15", color = Color.Gray)
+                    Text("1.8.16", color = Color.Gray)
                 }
             }
             Spacer(Modifier.height(24.dp))
